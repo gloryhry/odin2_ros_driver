@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -263,7 +264,15 @@ TEST(Decoder, MjpegFixtureAndStereoIsolation) {
   sdk::OdinImagePacket p;
   p.payload = fixture("mjpeg.jpg");
   p.timestamp = 123;
-  Decoder left, right;
+  const auto cpu_only = [](sdk::OdinDataFormat format) {
+    auto candidates = decoding::discover(format);
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [](const auto& c) { return c.hardware; }),
+                     candidates.end());
+    return candidates;
+  };
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  Decoder left(cpu_only, now), right(cpu_only, now);
   std_msgs::Header h;
   h.stamp = ros::Time(5, 0);
   auto images = left.decode(p, h);

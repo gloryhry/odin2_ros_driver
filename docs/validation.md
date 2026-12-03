@@ -1,5 +1,22 @@
 # 验证记录与实机验收
 
+## 2026-12-03 AGX Orin（L4T 36.4.3）SDK 20260518 实机验证
+
+**环境与设备**：AGX Orin（Ubuntu 22.04.5 LTS、L4T `36.4.3`、`nvidia-l4t-core 36.4.3-20250107174145`、JetPack 6.2、Docker 27.5.0 + `nvidia` runtime）；实机 Odin2（SN `P080400062`，固件 `2.0.9`，`get_device_info.sdk_version=2.0.2_20260518`，设备 IP `192.168.100.251`，回传网卡 `192.168.100.162`）。本轮所有服务器端构建、测试与输出文件均位于 `/home/ubuntu/odin2`。
+
+**构建与自动化测试**：在 Orin 上基于 L4T 36.4.3 Noetic 容器重新编译并执行全量测试，Catkin 汇总 `132 tests, 0 errors, 0 failures, 1 skipped`（含新增高频里程计零帧号回归用例 `UnsequencedZeroFrameCountHighFrequencyOdometryAdvancesByTimestamp`）；`jetson_support_test.py` 22 项全部通过；安装镜像 `ldd` 与 `runtime_smoke.py` 通过。
+
+**Jetson 预检与 NVDEC 硬解单测**：`scripts/jetson-preflight.sh` 通过，全部 7 个 GStreamer 插件与动态库校验通过；在 `--runtime=nvidia` + `ODIN_TEST_REQUIRE_HARDWARE=1` 下运行全量 `driver_tests`，**37/37 通过、0 失败、0 跳过**。其中 `Decoder.MjpegFixtureAndStereoIsolation` 使用 CPU 后端验证同步 MJPEG 与双目隔离，`HardwareDecoder.RealHardwareWhenExplicitlyRequested` 使用 `/dev/v4l2-nvdec` 验证真实硬件解码。
+
+**实机采集与功能验证**：使用隔离 ROS Master `127.0.0.1:11322`，完成以下两阶段验证。
+
+- 默认模式（10 s）：`points_raw` 10.29 Hz（18 字节布局、49152 点）、`imu/data_raw` 403.25 Hz（`orientation_covariance[0]=-1`），未启用话题零输出；`set_stream` 限频 5 Hz 与恢复 0 Hz 成功；只读标定下载 `start_file_transfer` 成功（3720 字节）。
+- 全通道并发 + 双目硬解（30 s）：`points_raw` 10.22 Hz、`points_slam` 10.22 Hz（16 字节布局）、`imu` 403.23 Hz、`odom_lf` 10.26 Hz、`odom_hf` 403.5 Hz（`odom` 通道 12514 收 / 12514 发，`out_of_order=0`，`sequence_gaps=0`）；双目 `camera0`/`camera1` 均以 `640×544` `bgr8` 约 30.2 Hz 经 `jetson/nvv4l2decoder`（`/dev/v4l2-nvdec`、`hardware_active=True`、`decode_errors=0`）硬件解码输出，无 CPU 回退告警。
+
+两阶段 `SIGINT` 优雅退出码均为 0（0.616 s / 0.816 s）。固件 `2.0.9` 的 `odom_hf` 固定发送 `frame_count=0`；本轮修复后按严格递增时间戳接纳后续包，重复时间戳与倒序包仍被拒绝。
+
+**待补齐项**：10 分钟连续双目硬解长稳压测与 `tegrastats` 负载记录、多设备隔离、`x-nav` 下游订阅去畸变实测及维护窗口网络切换／重启仍待后续现场验收。
+
 ## 2026-10-15 review 修复验收
 
 本轮以 `9c6ed8abdb712fe1678ec007765136e38cbfb72f` 和实施前已有工作区为基线，修复官方原始点云布局、adaptive 控制与恢复、编码流限频、时间 epoch 接纳及异步解码小尾帧超时，完整本地测试版本另注册已有 startup_query 测试。结构化结果、源码 SHA256、红绿回归和各架构报告路径见 [review-fixes-validation.json](review-fixes-validation.json)。下文 2026-10-14 的记录保留为历史证据。

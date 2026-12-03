@@ -25,7 +25,7 @@ odom 的配置 topic 是派生路径的基名，默认 `odom`；若设置为 `lo
 
 SDK 包时间戳为微秒；驱动进入 TimeMapper 前乘 1000，所有自定义 `device_timestamp_ns` 字段仍为纳秒。EncodedFrame 的 width/height 来自所请求的相机模式，自动模式可为 0；解码 Image 使用 JPEG 实际尺寸。每张 JPEG 独立，is_keyframe 为 true。EncodedFrame 不受 publish_rate 限制，图像／CameraInfo／CompressedImage 受其限制；降低编码带宽须调整设备采集 FPS。队列溢出和网络丢包仍可能造成缺帧。
 
-`ChannelStatus` 区分 received、published（发布过输出的 SDK 包数）、decoded_frames（硬件或 CPU 解码完成帧数）、sequence_gaps（SDK 帧号缺口）、queue_drops、decode_errors、invalid_packets、out_of_order、queue_depth、queue_bytes、last_receive_age 和 last_publish_latency_ms。odom 按 source type 独立检查时间与序号，统计汇总到统一 odom 通道。`reconnects` 记录成功建立连接次数，包含首次连接；重复／倒序帧计入 out_of_order，last_receive_age=-1 表示本连接尚未收到数据。SDK 未暴露完整网络丢包统计，sequence_gaps 不等于所有 UDP 丢包。
+`ChannelStatus` 区分 received、published（发布过输出的 SDK 包数）、decoded_frames（硬件或 CPU 解码完成帧数）、sequence_gaps（SDK 帧号缺口）、queue_drops、decode_errors、invalid_packets、out_of_order、queue_depth、queue_bytes、last_receive_age 和 last_publish_latency_ms。odom 按 source type 独立检查时间与序号，统计汇总到统一 odom 通道；当某 odom source type 固件固定发送 `frame_count=0`（如高频 `odom_hf`）时，允许时间戳严格递增的后续包通过，仍拒绝同时间戳重复或倒序包。`reconnects` 记录成功建立连接次数，包含首次连接；重复／倒序帧计入 out_of_order，last_receive_age=-1 表示本连接尚未收到数据。SDK 未暴露完整网络丢包统计，sequence_gaps 不等于所有 UDP 丢包。
 
 ## 服务约定
 

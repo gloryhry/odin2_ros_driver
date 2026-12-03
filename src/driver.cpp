@@ -128,6 +128,8 @@ struct DeviceDriver::Impl {
     struct SubstreamState {
       bool have_sequence = false;
       uint32_t sequence = 0;
+      bool have_timestamp = false;
+      uint64_t timestamp_ns = 0;
       ros::WallTime last_publish;
     };
     std::map<uint8_t, SubstreamState> substreams;
@@ -610,7 +612,8 @@ struct DeviceDriver::Impl {
       auto next_clock = clock;
       bool reset = false;
       const auto substream = packetSubstream(p);
-      auto stamp = next_clock.map(ch, substream, packetTimestampNs(p), received, reset);
+      const auto timestamp_ns = packetTimestampNs(p);
+      auto stamp = next_clock.map(ch, substream, timestamp_ns, received, reset);
       if (!stamp) {
         if (received.isZero())
           ++r.status.invalid_packets;
@@ -621,8 +624,15 @@ struct DeviceDriver::Impl {
       const auto sequence = packetSequence(p);
       auto& previous = r.substreams[substream];
       if (sequence && !reset) {
+        // Odin2 firmware leaves frame_count=0 on high-frequency odom (source_type=1)
+        // packets; accept advancing timestamps while still rejecting exact duplicates.
+        const bool unsequenced_zero_odom =
+            ch == Channel::kOdom && *sequence == 0 && previous.have_sequence &&
+            previous.sequence == 0 && previous.have_timestamp &&
+            timestamp_ns > previous.timestamp_ns;
         uint32_t delta = *sequence - previous.sequence;
-        if (previous.have_sequence && (delta == 0 || delta >= 0x80000000u)) {
+        if (!unsequenced_zero_odom && previous.have_sequence &&
+            (delta == 0 || delta >= 0x80000000u)) {
           ++r.status.out_of_order;
           return;
         }
@@ -651,10 +661,14 @@ struct DeviceDriver::Impl {
         data_cv.notify_all();
       }
       clock = std::move(next_clock);
-      if (sequence) {
+      {
         auto& current = r.substreams[substream];
-        current.sequence = *sequence;
-        current.have_sequence = true;
+        current.timestamp_ns = timestamp_ns;
+        current.have_timestamp = true;
+        if (sequence) {
+          current.sequence = *sequence;
+          current.have_sequence = true;
+        }
       }
       Envelope value;
       value.channel = ch;

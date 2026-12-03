@@ -14,6 +14,7 @@
 
 #include "odin2_ros_driver/DeviceStatus.h"
 #include "odin2_ros_driver/EncodedFrame.h"
+#include "odin2_ros_driver/OdomPacket.h"
 #include "odin2_ros_driver/driver.hpp"
 
 using namespace odin_driver;
@@ -521,6 +522,53 @@ TEST(Runtime, MultiplexedOdometrySourcesKeepIndependentSequenceAndTime) {
   ASSERT_TRUE(until([&] {
     return channelMatches(device.status.values().back(), Channel::kOdom,
                           [](const auto& c) { return c.received == 10 && c.out_of_order == 0; });
+  }));
+}
+TEST(Runtime, UnsequencedZeroFrameCountHighFrequencyOdometryAdvancesByTimestamp) {
+  auto cfg = settings();
+  cfg.streams.at(Channel::kOdom).enabled = true;
+  Running device(cfg);
+  Inbox<nav_msgs::Odometry> hf(device.node, "odom_hf"), lf(device.node, "odom_lf");
+  Inbox<odin2_ros_driver::OdomPacket> hf_sdk(device.node, "odom_hf/sdk");
+  ASSERT_TRUE(device.ready());
+  ASSERT_TRUE(until([&] {
+    return hf.subscriber.getNumPublishers() && hf_sdk.subscriber.getNumPublishers() &&
+           lf.subscriber.getNumPublishers();
+  }));
+  for (uint64_t timestamp : {1000000ULL, 1002500ULL, 1005000ULL})
+    device.sdk->emit(Channel::kOdom, odometry(1, 0, timestamp));
+  ASSERT_TRUE(until([&] {
+    return hf.values().size() == 3 && hf_sdk.values().size() == 3 &&
+           channelMatches(device.status.values().back(), Channel::kOdom, [](const auto& c) {
+             return c.received == 3 && c.published == 3 && c.out_of_order == 0 &&
+                    c.sequence_gaps == 0;
+           });
+  }));
+  const auto messages = hf_sdk.values();
+  for (const auto& message : messages) {
+    EXPECT_EQ(message.frame_count, 0u);
+    EXPECT_EQ(message.source_type, 1u);
+  }
+  EXPECT_LT(messages[0].header.stamp, messages[1].header.stamp);
+  EXPECT_LT(messages[1].header.stamp, messages[2].header.stamp);
+
+  device.sdk->emit(Channel::kOdom, odometry(1, 0, 1005000));  // Exact duplicate.
+  device.sdk->emit(Channel::kOdom, odometry(1, 0, 1003000));  // Older timestamp.
+  ASSERT_TRUE(until([&] {
+    return channelMatches(device.status.values().back(), Channel::kOdom,
+                          [](const auto& c) { return c.received == 5 && c.out_of_order == 2; });
+  }));
+  EXPECT_EQ(hf.values().size(), 3u);
+  EXPECT_EQ(hf_sdk.values().size(), 3u);
+
+  device.sdk->emit(Channel::kOdom, odometry(0, 10, 1010000));
+  device.sdk->emit(Channel::kOdom, odometry(0, 10, 1020000));  // Nonzero sequence still deduplicated.
+  ASSERT_TRUE(until([&] {
+    return lf.values().size() == 1 &&
+           channelMatches(device.status.values().back(), Channel::kOdom, [](const auto& c) {
+             return c.received == 7 && c.published == 4 && c.out_of_order == 3 &&
+                    c.sequence_gaps == 0;
+           });
   }));
 }
 TEST(Runtime, OdometryRateGateDoesNotSuppressOtherSources) {
