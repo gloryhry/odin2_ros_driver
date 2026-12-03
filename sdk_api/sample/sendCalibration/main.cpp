@@ -158,7 +158,7 @@ int main(int argc, char* argv[]) {
 
   // Set device to standby mode for file transfer
   std::cout << "Setting device to standby mode...\n";
-  if (SetDeviceMode(handle, OdinDeviceMode::kStandby) != OdinResult::kOk) {
+  if (SetOperatingMode(handle, OdinOperatingMode::kStandby) != OdinResult::kOk) {
     std::cerr << "Warning: Failed to set device mode.\n";
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(500));

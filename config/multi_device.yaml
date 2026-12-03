@@ -10,9 +10,6 @@ devices:
       enabled: true
     imu:
       enabled: true
-    telemetry:
-      enabled: true
-      transport: tcp
 - name: rear
   sn: REPLACE_WITH_REAR_SN
   device_ip: ''
@@ -24,6 +21,3 @@ devices:
       enabled: true
     imu:
       enabled: true
-    telemetry:
-      enabled: true
-      transport: tcp

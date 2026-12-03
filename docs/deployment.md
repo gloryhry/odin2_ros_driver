@@ -2,22 +2,30 @@
 
 ## 平台支持边界
 
-| 平台 | 构建／运行选择 | 验证边界 |
+本文构建与运行方式面向随仓库提供的 SDK **20260518**。供应商 changelog 标为 **V2.0.3_20260518**，但 GetSdkVersion 实际返回 **2.0.2_20260518**；镜像标签与 build-info.txt 的 sdk 字段按 changelog 使用 `2.0.3_20260518`，设备信息服务保留运行时返回值。既有 [验证记录](validation.md)、硬解／Jetson JSON 与日志属于旧 SDK 历史证据，不能证明本次迁移通过；须重新构建、运行测试并验收目标硬件。已发布标签也须核对具体 revision 和 digest，不能假定含有本次迁移。
+
+| 平台 | 构建／运行选择 | 当前验证边界 |
 |---|---|---|
-| x86_64 | Ubuntu20／ROS Noetic 原生或 linux/amd64 镜像 | 容器编译、模拟验收及 NVIDIA 合成码流硬解；真实 Odin2 待验收 |
-| ARM64 | Ubuntu20 原生或 linux/arm64 镜像 | 本轮 QEMU 编译／模拟验收；实际 ARM CPU 性能待验证 |
-| Orin JetPack5 | 通用或 JetPack 专用 ARM64 镜像，host 网络 | JetPack 专用镜像使用 nvv4l2decoder；实际 Jetson 待验收 |
-| Orin JetPack6 | 专用 Ubuntu22 容器内源码构建 ROS Noetic | 匹配 L4T 库与插件；实际 Jetson 待验收 |
+| x86_64 | Ubuntu20／ROS Noetic 原生或 linux/amd64 镜像 | 需重新执行迁移后的容器、模拟与 MJPEG 硬解测试；真实 Odin2 待验收 |
+| ARM64 | Ubuntu20 原生或 linux/arm64 镜像 | 需重新执行迁移后的编译／模拟测试；实际 ARM CPU 性能待验证 |
+| Orin JetPack5 | 通用或 JetPack 专用 ARM64 镜像，host 网络 | 专用镜像保留 MJPEG nvv4l2decoder 路径；当前 SDK 的 Jetson 验收待执行 |
+| Orin JetPack6 | 专用 Ubuntu22 容器内源码构建 ROS Noetic | 保留匹配 L4T 库与插件；当前 SDK 的 Jetson 验收待执行 |
 
 同架构发布镜像不启用 `-march=native`、fast-math 或 Orin 专有指令。Release 允许编译器基础自动向量化；可选 LTO。CPU 亲和性只影响驱动工作／控制线程。Orin 默认配置提供较小点云队列和编码透传选项；开启两路视频解码前，先按能力表选择合适分辨率／fps，再测量 CPU 和丢帧。
 
 ## 升级兼容性
 
-升级保留现有 topic 和 `.msg/.srv` 定义，但需同步检查以下配置与订阅端：
+从 SDK 3.3.0 迁移后，须同步修改 YAML、管理客户端和自定义消息订阅端；部分消息定义与服务已变化，需重新生成 ROS 消息并构建客户端。
 
-- 原始 PointCloud2 恢复官方 18 字节布局：`x/y/z` 为 FLOAT32（偏移 0/4/8），`intensity/confidence` 为 UINT8（偏移 12/13），`offset_time` 为 FLOAT32 秒（偏移 14），`row_step=width×18`。将订阅端旧 FLOAT32 intensity 注册及固定 20 字节解析改为新布局；PCL 使用字段映射读取。逐点时间按原始索引每 1536 点递增 `1/328.5` 秒，无效点保留索引，坐标为 NaN。
-- 滤波控制仅支持 adaptive。移除 YAML 中的 `confidence_threshold/min_depth`，否则配置校验失败；含 confidence/range 的服务请求整单拒绝，`set_filters` 仅接受 adaptive-only 请求。动态配置改用 `apply_adaptive`，旧 `apply_filters` 被拒绝。驱动不添加主机端滤波，参数详见 [参数说明](parameters.md)。
-- 相机 `publish_rate` 限制解码图像及 MJPEG CompressedImage，EncodedFrame 透传不按此值丢包。需要降低编码流带宽时调整设备采集 FPS，并确认新模式受能力表支持；升级前按设备 FPS 重新评估网络及订阅端负载。
+- 配置只保留 raw_point、slam_point、camera0、camera1、imu、odom 六个 SDK 通道（0、1、16、17、32、48）。移除 telemetry，把旧 odom_lf／odom_hf／tf 配置合并为一个 odom；默认仅启用 raw_point 与 imu。统一 odom topic 派生 `_lf`、`_hf`、两者的 `/sdk`、`_lidar2cam`、`_lidar2imu`，默认路径仍为 odom_lf／odom_hf。没有 transforms 话题；broadcast_tf 默认 false，开启时只广播 type 0 的 odom→imu 与 type 4 的 odom→map。
+- 相机 YAML 只接受 `format: mjpeg`，SetStream 使用 format=0；它是枚举值，不是旧位掩码。移除 H264／H265 和原始像素格式请求。StreamConfig／StreamMode 的 fps 改为 uint8（0～255）；非零采集 FPS 仍须提供能力表支持的宽高。EncodedFrame 的 format=0、is_keyframe=true，宽高来自所请求模式（自动模式可为 0），解码尺寸来自 JPEG。
+- 移除整个 filters 配置和 adaptive 参数控件。管理服务只保留 get_device_info、set_stream、set_device_mode、set_sensor_mode、get_network、set_network、reboot、start_file_transfer、get_transfer_status；旧通道读回、模式查询、滤波／adaptive、PTP／同步管理、重置／恢复默认和算法下行客户端须更新。sensor_mode 的 adaptive 枚举仍可选择。模式 setter 的 effective_mode 是驱动已接受值，SDK 没有独立 getter。
+- StartFileTransfer 请求删除 timeout_ms。当前 SDK 文件接口没有外部 timeout 或取消 API，command_timeout_ms 不控制文件任务；按任务状态确认结果。
+- SDK 时间戳是微秒，进入 TimeMapper 前乘 1000；ROS 自定义 device_timestamp_ns 字段仍为纳秒。Odom 改用 int64 定点数据，position／orientation／velocity／18 项 covariance 均乘 `1e-6`；标准 covariance 继续采用用户 36 项配置。DeviceStatus 不再包含 PTP 字段。
+- 原始 PointCloud2 保持官方 18 字节布局：x/y/z 为 FLOAT32（偏移 0/4/8），intensity/confidence 为 UINT8（偏移 12/13），offset_time 为 FLOAT32 秒（偏移 14），row_step=width×18。更早的固定 20 字节或 FLOAT32 intensity 订阅端仍须迁移；逐点时间按原始索引每 1536 点递增 1/328.5 秒，无效点保留索引并写 NaN。
+- 相机 publish_rate 限制解码图像及 MJPEG CompressedImage，EncodedFrame 逐包透传。降低编码流带宽须调整设备采集 FPS，并按实际网络及订阅端负载验收。SDK 现在静态链接，部署脚本不应再要求 libodin_sdk.so 版本链。
+
+完整参数与调用见 [参数说明](parameters.md) 和 [接口说明](interfaces.md)。
 
 ## Docker 和 Compose
 
@@ -33,7 +41,7 @@ docker buildx build --platform linux/amd64 --target test-results \
   -f docker/Dockerfile --output type=local,dest=/tmp/odin2-reports .
 ```
 
-Docker 是 build → test → install → runtime 多阶段，test-results 为独立 scratch 导出阶段。runtime 依赖通过测试的 install，并执行安装空间 smoke：验证 ldd、ROS Python 消息和真实 SDK 节点状态，不要求连接硬件。运行镜像不包含编译器和 mock 节点。
+Docker 是 build → test → install → runtime 多阶段，test-results 为独立 scratch 导出阶段。runtime 依赖通过测试的 install，并执行安装空间 smoke：验证 ldd、ROS Python 消息和真实 SDK 节点状态，不要求连接硬件。SDK 通过启用 PIC 的静态 libodin_sdk.a 编入驱动，不需要运行时 SDK SO 链。测试夹具只生成 mjpeg.jpg 和 hw-mjpeg.jpg。运行镜像不包含编译器和 mock 节点；本页描述构建流程，不声称本次迁移已构建成功。
 
 ```bash
 mkdir -p calibration output
@@ -94,7 +102,7 @@ docker pull ghcr.io/gloryhry/odin2_ros_driver@sha256:YOUR_MANIFEST_DIGEST
 
 先查看 `/odin2/status` 的 `state`、`last_error`、`reconnects` 和各通道计数。`retrying` 且 `reconnects=0` 表示初始化尚未完成。驱动会记录失败接口、通道、传输方式和 SDK 返回码；SDK 原始日志写入标准错误并及时刷新，可直接通过 `docker logs` 查看。
 
-`OdinCommand::SendStartStream: error code 1` 表示设备已应答，但拒绝了通道订阅，设备协议的 `ret_code=1` 仅表示通用失败。它与驱动中的 `SDK result 1`（SDK 未初始化或设备未连接）不是同一组错误码。应结合失败通道、设备固件版本及匹配的 SDK 协议继续排查，不能仅凭此码认定网络断开或固件版本不兼容。`algo downlink 0x40 subscribe rejected` 是可选下行通道警告，SDK 会继续初始化；启动失败应看其后的具体接口错误。
+`OdinCommand::SendStartStream: error code 1` 表示设备已应答，但拒绝了通道订阅，设备协议的 ret_code=1 仅表示通用失败。它与驱动中的 SDK result 1（SDK 未初始化或设备未连接）不是同一组错误码。应结合失败通道、设备固件版本及 20260518 SDK 协议继续排查，不能仅凭此码认定网络断开或固件版本不兼容。当前构建适配先建立数据监听，再发送订阅，并保留命令应答错误；SDK 版本或源码变化导致适配点不匹配时应重新审核，不应移除配置阶段的检查。
 
 需要详细 SDK 日志时，可先停止原服务，再临时运行诊断实例，避免同一设备被重复控制；诊断结束后按 Ctrl+C 并恢复原服务：
 
@@ -123,7 +131,7 @@ sudo sysctl -w net.core.netdev_max_backlog=5000
 ip -s link show YOUR_SENSOR_INTERFACE
 ```
 
-原版 SDK 的 socket buffer 请求与上限受内核限制；改变最大值不保证实际 socket 全部采用此大小。记录网卡丢包、PTP、温度、CPU 频率及同机其他负载，避免只凭 ROS 帧号缺口判断网络根因。
+原版 SDK 的 socket buffer 请求与上限受内核限制；改变最大值不保证实际 socket 全部采用此大小。记录网卡丢包、主机时间同步、温度、CPU 频率及同机其他负载，避免只凭 ROS 帧号缺口判断网络根因。当前 SDK 不提供驱动侧 PTP 状态查询；如现场使用 PTP，应另外记录其同步证据。
 
 ## 基准记录
 
@@ -135,7 +143,7 @@ rosrun odin2_ros_driver benchmark.py --device odin2 --seconds 120 \
 
 CSV 包括墙钟、各通道 received／published／decoded_frames、序号缺口、队列丢弃／深度／字节、解码失败、最新回调到主机发布延迟、RSS、CPU 百分比及接收／发布／解码速率。CPU 百分比以一个逻辑 CPU 为100%，多核可超过100%；ROS status 每0.5秒采样，last_latency_ms 是最近包的主机处理延迟，不是所有包延迟分布、网络延迟或传感器到ROS总延迟。
 
-测量至少覆盖默认输出、双目MJPEG、H264/H265、编码透传、全通道和两设备，每种模式运行5～10分钟，保存配置、固件、网卡、系统／镜像版本、CPU频率与功耗。QEMU 数据只用于功能验证，不作为 ARM／Orin 实机性能结论。
+测量至少覆盖默认原始点云／IMU、双目 MJPEG 解码、MJPEG 编码透传、六通道和两设备，每种模式运行 5～10 分钟，保存配置、固件、网卡、SDK／驱动／镜像版本、CPU 频率与功耗。QEMU 数据只用于功能验证，不作为 ARM／Orin 实机性能结论；旧 SDK CSV 也不能代替本次迁移后的新测量。
 
 ## 硬件解码部署
 

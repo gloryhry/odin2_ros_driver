@@ -8,7 +8,6 @@
         streams:
           raw_point: {enabled: true}
           imu: {enabled: false}
-          telemetry: {enabled: false}
       - name: fixed_second
         device_ip: 127.0.0.2
         host_ip: 127.0.0.1
@@ -16,7 +15,6 @@
         streams:
           raw_point: {enabled: true}
           imu: {enabled: false}
-          telemetry: {enabled: false}
     </rosparam>
   </node>
   <node pkg="odin2_ros_driver" type="odin2_mock_node" name="wrong_sn_driver" output="screen">

@@ -27,8 +27,7 @@ try:
     rospy.init_node('install_smoke', anonymous=True)
     rospy.set_param('/odin2_driver/devices', [{
         'name': 'smoke', 'device_ip': '127.0.0.2', 'host_ip': '127.0.0.1',
-        'streams': {'raw_point': {'enabled': False}, 'imu': {'enabled': False},
-                    'telemetry': {'enabled': False}}}])
+        'streams': {'raw_point': {'enabled': False}, 'imu': {'enabled': False}}}])
     node = subprocess.Popen(['/opt/odin2/lib/odin2_ros_driver/odin2_node'])
     latest = []
     sub = rospy.Subscriber('/smoke/status', DeviceStatus, lambda s: latest.append(s), queue_size=1)

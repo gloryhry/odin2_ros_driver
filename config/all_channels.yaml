@@ -10,16 +10,9 @@ devices:
       enabled: true
     imu:
       enabled: true
-    telemetry:
-      enabled: true
-      transport: tcp
     slam_point:
       enabled: true
-    odom_lf:
-      enabled: true
-    odom_hf:
-      enabled: true
-    tf:
+    odom:
       enabled: true
     camera0:
       enabled: true

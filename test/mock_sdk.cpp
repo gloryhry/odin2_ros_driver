@@ -1,12 +1,19 @@
 #include "mock_sdk.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <thread>
 namespace odin_driver {
 namespace {
+template <class T>
+std::vector<uint8_t> packed(std::initializer_list<T> values) {
+  std::vector<uint8_t> bytes(values.size() * sizeof(T));
+  if (!bytes.empty()) std::memcpy(bytes.data(), values.begin(), bytes.size());
+  return bytes;
+}
 class MockSdk final : public SdkFacade {
   struct Device {
     std::mutex mutex;
@@ -18,7 +25,6 @@ class MockSdk final : public SdkFacade {
     uint8_t mode = 1, sensor = 0, sync = 0;
     bool world = false;
     bool queried = false;
-    sdk::OdinLidarFilterParams filters;
     sdk::NetworkAttribute network;
     std::map<sdk::OdinDataFormat, std::vector<uint8_t>> fixtures;
   };
@@ -41,12 +47,11 @@ class MockSdk final : public SdkFacade {
         m.width = 16;
         m.height = 16;
         m.fps = 10;
-        m.format = static_cast<sdk::OdinDataFormat>(15);
+        m.format = sdk::OdinDataFormat::kImageMjpeg;
       } else
         m.format = static_cast<sdk::OdinDataFormat>(c == Channel::kRawPoint    ? 0x10
                                                     : c == Channel::kSlamPoint ? 0x20
                                                     : c == Channel::kImu       ? 0x30
-                                                    : c == Channel::kTf        ? 0x50
                                                                                : 0x40);
       cap.modes.push_back(m);
       caps.push_back(cap);
@@ -79,13 +84,13 @@ class MockSdk final : public SdkFacade {
       if (!callback || mode != 1 || fault(d->sn, "force_offline") || fault(d->sn, "stop_data"))
         continue;
       ++seq;
-      uint64_t ns = uint64_t(seq) * 100000000 + 1000000000;
+      uint64_t us = uint64_t(seq) * 100000 + 1000000;
       for (const auto& pair : list) {
         auto c = pair.first;
         Packet packet;
         if (c == Channel::kRawPoint) {
           sdk::OdinPointCloudPacket p;
-          p.timestamp = ns;
+          p.timestamp = us;
           p.frame_count = seq;
           sdk::OdinRawPoint<float> point;
           point.x = 1000;
@@ -93,11 +98,12 @@ class MockSdk final : public SdkFacade {
           point.z = 500;
           point.intensity = 42;
           point.confidence = 200;
-          p.points = {point};
+          p.point_count = 1;
+          p.payload = packed({point});
           packet = p;
         } else if (c == Channel::kSlamPoint) {
           sdk::OdinSlamPacket p;
-          p.timestamp = ns;
+          p.timestamp = us;
           p.frame_count = seq;
           sdk::OdinSlamPoint<float> point;
           point.x = world ? 2000 : 1000;
@@ -105,69 +111,49 @@ class MockSdk final : public SdkFacade {
           point.z = 250;
           point.r = 255;
           point.a = 255;
-          p.points = {point};
+          p.point_count = 1;
+          p.payload = packed({point});
           packet = p;
         } else if (c == Channel::kImu) {
           sdk::OdinImuPacket p;
-          p.timestamp = ns;
+          p.timestamp = us;
           sdk::OdinImuSample s;
           s.gyro_x = 0.5;
           s.acc_z = 9.81;
-          p.samples = {s};
+          s.timestamp = us;
+          s.sequence = seq;
+          p.sample_count = 1;
+          p.payload = packed({s});
           packet = p;
-        } else if (c == Channel::kOdomLF || c == Channel::kOdomHF) {
-          sdk::OdinOdomPacket p;
-          p.timestamp = ns;
-          p.frame_count = seq;
-          sdk::OdinOdomData od;
-          od.pos[0] = 1;
-          od.orient[3] = 1;
-          od.linear_velocity[0] = 0.2;
-          od.type = c == Channel::kOdomHF ? 1 : 0;
-          for (int i = 0; i < 18; ++i)
-            od.cov[i] = i;
-          p.data = {od};
-          packet = p;
-        } else if (c == Channel::kTf) {
-          sdk::OdinTfPacket p;
-          p.timestamp = ns;
-          p.frame_count = seq;
-          p.frame_id = "odom";
-          p.child_frame_id = "imu";
-          p.translation[0] = 1;
-          packet = p;
-        } else if (c == Channel::kTelemetry) {
-          sdk::OdinTelemetryPacket p;
-          p.timestamp = ns;
-          p.frame_count = seq;
-          p.data.uptime_s = seq / 10;
-          p.data.cpu_pct = 25;
-          p.data.mem_used_kb = 100;
-          p.data.mem_total_kb = 1000;
-          p.data.mem_use_rate = 10;
-          p.data.load_1 = 0.25;
-          packet = p;
+        } else if (c == Channel::kOdom) {
+          for (uint8_t source = 0; source < 5; ++source) {
+            sdk::OdinOdomPacket p;
+            p.timestamp = us;
+            p.frame_count = seq;
+            p.data_count = 0;  // Real firmware leaves this count unset.
+            sdk::OdinOdomData od{};
+            od.pos[0] = 1000000;
+            od.orient[3] = 1000000;
+            od.linear_velocity[0] = 200000;
+            od.type = source;
+            for (int i = 0; i < 18; ++i) od.cov[i] = int64_t(i) * 1000000;
+            p.payload = packed({od});
+            Packet value = OdomEnvelope{p, static_cast<sdk::OdomSourceType>(source)};
+            callback(c, value);
+            if (fault(d->sn, "duplicate_packets")) callback(c, value);
+          }
+          continue;
         } else if (isCamera(c)) {
           if (c == Channel::kImage1 && fault(d->sn, "pause_camera1"))
             continue;
-          sdk::OdinCameraPacket p;
-          p.timestamp = ns;
+          sdk::OdinImagePacket p;
+          p.timestamp = us;
           p.frame_count = seq;
-          p.width = 16;
-          p.height = 16;
-          p.format = pair.second.mode.format;
-          p.is_keyframe = true;
-          if (p.format == sdk::OdinDataFormat::kImageNv12) {
-            p.payload.resize(16 * 16 * 3 / 2, 128);
-            std::fill(p.payload.begin(), p.payload.begin() + 256, 80);
-          } else
-            p.payload = d->fixtures[p.format];
+          p.payload = d->fixtures[sdk::OdinDataFormat::kImageMjpeg];
           if (c == Channel::kImage1 && fault(d->sn, "corrupt_camera1"))
             p.payload = {1, 2, 3, 4};
           packet = std::move(p);
         }
-        if (c == Channel::kTelemetry && fault(d->sn, "fail_telemetry"))
-          continue;
         callback(c, packet);
         if (fault(d->sn, "duplicate_packets"))
           callback(c, std::move(packet));
@@ -201,12 +187,9 @@ class MockSdk final : public SdkFacade {
     auto d = std::make_shared<Device>();
     d->sn = descriptor.sn;
     d->network = descriptor.network;
-    d->filters.has_confidence = d->filters.has_range = d->filters.has_adaptive = true;
     std::string root = std::getenv("ODIN_TEST_FIXTURES") ? std::getenv("ODIN_TEST_FIXTURES") : "";
     for (auto pair : std::vector<std::pair<sdk::OdinDataFormat, std::string>>{
-             {sdk::OdinDataFormat::kImageMjpeg, "mjpeg.jpg"},
-             {sdk::OdinDataFormat::kImageH264, "h264.bin"},
-             {sdk::OdinDataFormat::kImageH265, "h265.bin"}}) {
+             {sdk::OdinDataFormat::kImageMjpeg, "mjpeg.jpg"}}) {
       std::ifstream file(root + "/" + pair.second, std::ios::binary);
       d->fixtures[pair.first] = std::vector<uint8_t>(std::istreambuf_iterator<char>(file), {});
     }
@@ -243,7 +226,7 @@ class MockSdk final : public SdkFacade {
     } else if (fault(d->sn, "fail_next_start", true) || fault(d->sn, "fail_all_starts")) {
       r.code = sdk::OdinResult::kCommunicationError;
       r.message = "injected stream failure";
-    } else if (!(c == Channel::kTelemetry && fault(d->sn, "fail_telemetry")))
+    } else
       d->streams[c] = s;
     return r;
   }
@@ -287,54 +270,21 @@ class MockSdk final : public SdkFacade {
     std::lock_guard<std::mutex> lock(d->mutex);
     switch (c.kind) {
       case CommandKind::Info:
-        r.firmware = "mock-3.3.0";
+        r.firmware = "mock-2.0.3";
         r.network = d->network;
         r.capabilities = capabilities();
         break;
       case CommandKind::Capabilities:
         r.capabilities = capabilities();
         break;
-      case CommandKind::ChannelInfo:
-        r.channel.subscribed = d->streams.count(c.channel);
-        if (r.channel.subscribed) {
-          r.channel.transport_mode = d->streams[c.channel].transport;
-          r.channel.format = d->streams[c.channel].mode.format;
-          r.channel.dst_port = 12345;
-        }
-        break;
-      case CommandKind::GetDeviceMode:
-        r.mode = d->mode;
+      case CommandKind::FirmwareVersion:
+        r.firmware = "mock-2.0.3";
         break;
       case CommandKind::SetDeviceMode:
         d->mode = c.mode;
         break;
-      case CommandKind::GetSensorMode:
-        r.mode = d->sensor;
-        break;
       case CommandKind::SetSensorMode:
         d->sensor = c.mode;
-        break;
-      case CommandKind::GetSyncMode:
-        r.mode = d->sync;
-        break;
-      case CommandKind::SetSyncMode:
-        d->sync = c.mode;
-        break;
-      case CommandKind::GetFilters:
-        // Firmware 0x33 is a placeholder: a successful ACK has an empty TLV.
-        break;
-      case CommandKind::SetFilters:
-        // Firmware 0x32 acknowledges without changing any physical parameter.
-        break;
-      case CommandKind::GetAdaptive:
-        r.adaptive = d->filters.adaptive;
-        break;
-      case CommandKind::SetAdaptive:
-        d->filters.adaptive = c.adaptive;
-        if (fault(d->sn, "fail_next_adaptive", true)) {
-          r.code = sdk::OdinResult::kTimeout;
-          r.message = "injected timeout after adaptive write";
-        }
         break;
       case CommandKind::GetNetwork:
         r.network = d->network;
@@ -342,10 +292,6 @@ class MockSdk final : public SdkFacade {
       case CommandKind::SetNetwork:
         d->network = c.network;
         ros::param::set("/odin2_mock/" + d->sn + "/ip_address", c.network.ip_address);
-        break;
-      case CommandKind::Ptp:
-        r.ptp.sync_state = 2;
-        r.ptp.offset_ns = 5;
         break;
       default:
         break;

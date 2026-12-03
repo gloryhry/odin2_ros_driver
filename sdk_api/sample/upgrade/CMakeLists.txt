@@ -16,7 +16,7 @@ add_executable(odin_OTA_tool upgrade.cpp)
 target_include_directories(odin_OTA_tool
     PRIVATE
         ${SDK_ROOT}/include
-        ${SDK_ROOT}/include/logger
+        ${SDK_ROOT}/sdk/logger
         ${SDK_ROOT}/sdk/src
         ${SDK_ROOT}/sdk/utils/http
         ${SDK_ROOT}/3rdparty)

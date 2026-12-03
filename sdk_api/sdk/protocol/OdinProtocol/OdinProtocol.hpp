@@ -1,14 +1,5 @@
 #pragma once
 
-/**
- * @file OdinProtocol.hpp
- * @brief Odin on-wire protocol frame headers and constants.
- * @details Defines the data frame header (protocol v2, 32B naturally aligned) and the
- *          command frame header, plus the OdinConst size/offset constants derived via
- *          sizeof()/offsetof(). The data wire is v2 (breaking change vs the legacy 27B
- *          header); the command wire is unchanged.
- */
-
 #include <cstddef>  // for offsetof
 
 #include "../IProtocol/IProtocol.hpp"
@@ -18,43 +9,34 @@ namespace odin {
 namespace sdk {
 
 /* ============================================================================
- * Odin Data Frame Header (wire protocol v2)
- * ============================================================================ */
-
-/**
- * @brief On-wire data frame header (protocol v2, 32 bytes, naturally aligned).
- * @details Prefixes every data chunk (point cloud / image / IMU / odom) on UDP/TCP.
- *          v2 supersedes the legacy 27B header: first byte `sof` is fixed to 0xAD,
- *          second byte `version` is fixed to 0x02. `payload_len` is the pure payload
- *          size (excludes this header); reassembly is driven by `chunk_index` +
- *          `chunk_count` (+ `flags` bit0 = last_chunk); per-sample IMU timestamps are
- *          reconstructed as `timestamp + j*interval_ns`; the data-plane `crc32` defaults
- *          to 0 (structural fields are used for validation). Layout is verified by
- *          static_asserts below.
+ * Odin Data Frame Header
+ * ============================================================================
+ * Frame format:
+ *   [0]      version
+ *   [1-2]    length (total frame size)
+ *   [3-4]    dot_or_sample_count
+ *   [5-6]    udp_count
+ *   [7-10]   frame_count (uint32_t)
+ *   [11]     data_type
+ *   [12]     time_type
+ *   [13-14]  reserved
+ *   [15-18]  crc32
+ *   [19-26]  timestamp (uint64_t)
  */
+#pragma pack(push, 1)
 struct OdinDataFrameHeader {
-  uint8_t sof = 0;             ///< Start of frame marker, fixed 0xAD (OdinConst::kDataSof)
-  uint8_t version = 0;         ///< Protocol version (v2 = 2) init by OdinConst::kDataVersion
-  uint8_t data_type = 0;       ///< Channel type (0x00 raw/0x01 slam/0x10-0x11 image/0x20 imu/0x30 odom/0x40 algo/0x41 calib/0x42 telemetry)
-  uint8_t flags = 0;           ///< Bit0 = last_chunk; remaining bits reserved
-  uint32_t frame_seq = 0;      ///< Frame sequence number
-  uint16_t chunk_index = 0;    ///< Zero-based chunk index within the frame
-  uint16_t chunk_count = 0;    ///< Total chunk count of the frame
-  uint16_t element_count = 0;  ///< Element count in this chunk (points/samples/bytes)
-  uint16_t payload_len = 0;    ///< Pure payload byte count of this chunk (excludes header)
-  uint64_t timestamp = 0;      ///< Timestamp (ns) of the first element in this chunk
-  uint32_t interval_ns = 0;    ///< IMU only: inter-sample interval (ns); 0 for other channels
-  uint32_t crc32 = 0;          ///< Payload CRC32 (data plane defaults to 0)
+  uint8_t version = 0;
+  uint16_t length = 0;
+  uint16_t dot_or_sample_count = 0;
+  uint16_t udp_count = 0;
+  uint32_t frame_count = 0;
+  uint8_t data_type = 0;
+  uint8_t time_type = 0;
+  uint16_t reserved = 0;
+  uint32_t crc32 = 0;
+  uint64_t timestamp = 0;
 };
-static_assert(sizeof(OdinDataFrameHeader) == 32, "OdinDataFrameHeader (v2) must be 32 bytes");
-static_assert(offsetof(OdinDataFrameHeader, frame_seq) == 4, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, chunk_index) == 8, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, chunk_count) == 10, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, element_count) == 12, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, payload_len) == 14, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, timestamp) == 16, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, interval_ns) == 24, "v2 header layout");
-static_assert(offsetof(OdinDataFrameHeader, crc32) == 28, "v2 header layout");
+#pragma pack(pop)
 
 /* ============================================================================
  * Odin Command Frame Header
@@ -92,9 +74,7 @@ struct OdinCommandFrameHeader {
  */
 namespace OdinConst {
 constexpr uint8_t kSof = 0xAE;
-constexpr uint8_t kVersion = 0x02;      // control protocol version (subscribe/port decoupled)
-constexpr uint8_t kDataSof = 0xAD;     // data frame start-of-frame marker
-constexpr uint8_t kDataVersion = 0x02;  // data wire protocol version (v2)
+constexpr uint8_t kVersion = 0x00;
 constexpr uint8_t kCmdTypeReq = 0x00;
 constexpr uint8_t kCmdTypeAck = 0x01;
 constexpr uint8_t kSendTypeHost = 0x00;
@@ -109,7 +89,7 @@ constexpr size_t kCrc16EndOffset = offsetof(OdinCommandFrameHeader, crc16);
 }  // namespace OdinConst
 
 // Compile-time struct size validation
-static_assert(sizeof(OdinDataFrameHeader) == 32, "Unexpected data header size (v2)");
+static_assert(sizeof(OdinDataFrameHeader) == 27, "Unexpected data header size");
 static_assert(sizeof(OdinCommandFrameHeader) == 18, "Unexpected command header size");
 static_assert(OdinConst::kCrc16EndOffset == 12, "Unexpected CRC16 offset");
 

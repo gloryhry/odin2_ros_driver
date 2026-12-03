@@ -10,9 +10,6 @@ devices:
       enabled: true
     imu:
       enabled: true
-    telemetry:
-      enabled: true
-      transport: tcp
     camera0:
       enabled: true
       format: mjpeg

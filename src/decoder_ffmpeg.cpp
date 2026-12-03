@@ -149,7 +149,7 @@ class FfmpegBackend final : public Backend {
     }
     if (code < 0)
       fail("sending packet", code);
-    // HEVC can conceal a failed get_format() and return success/EAGAIN instead of INVALIDDATA.
+    // A hardware candidate must not silently fall back inside FFmpeg.
     if (negotiation_failed_)
       throw Error(Failure::backend, "hardware pixel format negotiation failed");
   }
@@ -319,15 +319,10 @@ int priority(AVHWDeviceType type) {
 }
 }  // namespace
 std::vector<Candidate> discover(sdk::OdinDataFormat format) {
-  AVCodecID id = format == sdk::OdinDataFormat::kImageMjpeg  ? AV_CODEC_ID_MJPEG
-                 : format == sdk::OdinDataFormat::kImageH264 ? AV_CODEC_ID_H264
-                 : format == sdk::OdinDataFormat::kImageH265 ? AV_CODEC_ID_HEVC
-                                                             : AV_CODEC_ID_NONE;
-  if (id == AV_CODEC_ID_NONE)
-    throw std::invalid_argument("unknown compressed camera format");
-  const char* software_name = id == AV_CODEC_ID_MJPEG  ? "mjpeg"
-                              : id == AV_CODEC_ID_H264 ? "h264"
-                                                       : "hevc";
+  if (format != sdk::OdinDataFormat::kImageMjpeg)
+    throw std::invalid_argument("only MJPEG decoding is supported");
+  const AVCodecID id = AV_CODEC_ID_MJPEG;
+  const char* software_name = "mjpeg";
   const AVCodec* software = avcodec_find_decoder_by_name(software_name);
   struct Ranked {
     int rank;
@@ -398,18 +393,5 @@ std::vector<Candidate> discover(sdk::OdinDataFormat format) {
     out.push_back(std::move(cpu));
   }
   return out;
-}
-sensor_msgs::Image convertNv12(const sdk::OdinCameraPacket& p) {
-  if (!p.width || !p.height || p.width % 2 || p.height % 2 || p.width > 8192 || p.height > 8192 ||
-      p.payload.size() != size_t(p.width) * p.height * 3 / 2)
-    throw Error(Failure::bitstream, "NV12 payload size/dimensions mismatch");
-  AVFrame frame{};
-  frame.width = p.width;
-  frame.height = p.height;
-  frame.format = AV_PIX_FMT_NV12;
-  av_image_fill_arrays(frame.data, frame.linesize, p.payload.data(), AV_PIX_FMT_NV12, p.width,
-                       p.height, 1);
-  Converter converter;
-  return converter.convert(&frame);
 }
 }  // namespace odin_driver::decoding

@@ -8,24 +8,15 @@
 #include <odin2_ros_driver/DeviceConfig.h>
 #include <odin2_ros_driver/DeviceStatus.h>
 #include <odin2_ros_driver/EncodedFrame.h>
-#include <odin2_ros_driver/GetAdaptive.h>
-#include <odin2_ros_driver/GetChannelConfig.h>
 #include <odin2_ros_driver/GetDeviceInfo.h>
-#include <odin2_ros_driver/GetFilters.h>
-#include <odin2_ros_driver/GetMode.h>
 #include <odin2_ros_driver/GetNetwork.h>
-#include <odin2_ros_driver/GetPtpStatus.h>
 #include <odin2_ros_driver/GetTransferStatus.h>
-#include <odin2_ros_driver/SendAlgoData.h>
-#include <odin2_ros_driver/SetAdaptive.h>
-#include <odin2_ros_driver/SetFilters.h>
 #include <odin2_ros_driver/SetMode.h>
 #include <odin2_ros_driver/SetNetwork.h>
 #include <odin2_ros_driver/SetStream.h>
 #include <odin2_ros_driver/StartFileTransfer.h>
 #include <sched.h>
 #include <sensor_msgs/CompressedImage.h>
-#include <tf2_msgs/TFMessage.h>
 #include <tf2_ros/transform_broadcaster.h>
 #include <unistd.h>
 
@@ -72,37 +63,6 @@ sdk::NetworkAttribute network(const msg::NetworkConfig& n) {
   v.mac = n.mac;
   v.dhcp = n.dhcp;
   v.ptp = n.ptp;
-  return v;
-}
-msg::FilterConfig filters(const sdk::OdinLidarFilterParams& f) {
-  msg::FilterConfig v;
-  v.has_confidence = f.has_confidence;
-  v.confidence_threshold = f.confidence.confidence_threshold;
-  v.has_adaptive = f.has_adaptive;
-  v.cdf_percentile = f.adaptive.cdf_percentile;
-  v.outdoor_threshold = f.adaptive.outdoor_threshold;
-  v.has_range = f.has_range;
-  v.min_depth = f.range.min_depth;
-  return v;
-}
-sdk::OdinLidarFilterParams filters(const msg::FilterConfig& f) {
-  sdk::OdinLidarFilterParams v;
-  v.has_confidence = f.has_confidence;
-  v.confidence.confidence_threshold = f.confidence_threshold;
-  v.has_adaptive = f.has_adaptive;
-  v.adaptive.cdf_percentile = f.cdf_percentile;
-  v.adaptive.outdoor_threshold = f.outdoor_threshold;
-  v.has_range = f.has_range;
-  v.range.min_depth = f.min_depth;
-  return v;
-}
-msg::PtpStatus ptp(const sdk::OdinPtpSyncStatus& p) {
-  msg::PtpStatus v;
-  v.sync_state = p.sync_state;
-  v.servo_state = p.servo_state;
-  v.offset_ns = p.offset_ns;
-  v.path_delay_ns = p.path_delay_ns;
-  v.freq_ppb = p.freq_ppb;
   return v;
 }
 msg::StreamConfig streamMessage(Channel c, const StreamSettings& s) {
@@ -163,13 +123,19 @@ struct DeviceDriver::Impl {
     explicit Runtime(const decoding::Discovery& discovery)
         : decoder(discovery, [] { return std::chrono::steady_clock::now(); }) {}
     BoundedQueue queue;
-    ros::Publisher primary, encoded, compressed, info, raw_odom;
+    ros::Publisher primary, encoded, compressed, info;
+    ros::Publisher odom_lf, odom_lf_sdk, odom_hf, odom_hf_sdk, odom_lidar2cam, odom_lidar2imu;
+    struct SubstreamState {
+      bool have_sequence = false;
+      uint32_t sequence = 0;
+      ros::WallTime last_publish;
+    };
+    std::map<uint8_t, SubstreamState> substreams;
     std::unique_ptr<camera_info_manager::CameraInfoManager> calibration;
     Decoder decoder;
     DecoderInfo decoder_info;
     msg::ChannelStatus status;
-    bool busy = false, have_sequence = false, decoder_pending = false, decoder_active = false;
-    uint32_t sequence = 0;
+    bool busy = false, decoder_pending = false, decoder_active = false;
     uint64_t decode_generation = 0, decoder_seen = 0, decoder_epoch = UINT64_MAX;
     ros::WallTime last_receive, last_publish;
     ros::WallTime last_decoded_publish, last_wire_publish;
@@ -188,14 +154,12 @@ struct DeviceDriver::Impl {
   std::thread controller;
   std::vector<std::thread> workers;
   std::atomic<bool> stopping{false};
-  bool started = false, ready = false, file_busy = false, ptp_available = false;
+  bool started = false, ready = false, file_busy = false;
   uint8_t operating_mode = 1;
   uint64_t generation = 0, reconnects = 0, next_job = 1;
   TimeMapper clock;
   std::string state = "disconnected", last_error;
   std::map<uint64_t, msg::TransferStatus> jobs;
-  sdk::OdinPtpSyncStatus last_ptp;
-  std::optional<sdk::OdinAdaptiveFilterParam> desired_adaptive, pending_adaptive_restore;
   std::optional<sdk::NetworkAttribute> pending_network;
   ros::Publisher status_pub, transfer_pub;
   ros::WallTime connected_at;
@@ -214,7 +178,6 @@ struct DeviceDriver::Impl {
         cfg(std::move(c)),
         sdk(std::move(s)),
         clock(cfg.time_mode, cfg.time_offset_ns) {
-    desired_adaptive = cfg.initial_adaptive;
     for (auto ch : channels()) {
       auto r = std::make_unique<Runtime>(discovery);
       const auto& settings = cfg.streams.at(ch);
@@ -234,13 +197,14 @@ struct DeviceDriver::Impl {
             cam, cfg.name + "_" + channelName(ch), settings.camera_info_url);
       } else if (ch == Channel::kImu)
         r->primary = node.advertise<sensor_msgs::Imu>(settings.topic, 100);
-      else if (ch == Channel::kOdomLF || ch == Channel::kOdomHF) {
-        r->primary = node.advertise<nav_msgs::Odometry>(settings.topic, 20);
-        r->raw_odom = node.advertise<msg::OdomPacket>(settings.topic + "/sdk", 20);
-      } else if (ch == Channel::kTf)
-        r->primary = node.advertise<tf2_msgs::TFMessage>(settings.topic, 20);
-      else
-        r->primary = node.advertise<msg::Telemetry>(settings.topic, 4);
+      else if (ch == Channel::kOdom) {
+        r->odom_lf = node.advertise<nav_msgs::Odometry>(settings.topic + "_lf", 20);
+        r->odom_lf_sdk = node.advertise<msg::OdomPacket>(settings.topic + "_lf/sdk", 20);
+        r->odom_hf = node.advertise<nav_msgs::Odometry>(settings.topic + "_hf", 100);
+        r->odom_hf_sdk = node.advertise<msg::OdomPacket>(settings.topic + "_hf/sdk", 100);
+        r->odom_lidar2cam = node.advertise<nav_msgs::Odometry>(settings.topic + "_lidar2cam", 20);
+        r->odom_lidar2imu = node.advertise<nav_msgs::Odometry>(settings.topic + "_lidar2imu", 20);
+      }
       streams[ch] = std::move(r);
     }
     status_pub = node.advertise<msg::DeviceStatus>("status", 1, true);
@@ -332,77 +296,6 @@ struct DeviceDriver::Impl {
       return sdk->execute(handle, c);
     });
   }
-  static bool sameAdaptive(const sdk::OdinAdaptiveFilterParam& a,
-                           const sdk::OdinAdaptiveFilterParam& b) {
-    return a.cdf_percentile == b.cdf_percentile && a.outdoor_threshold == b.outdoor_threshold;
-  }
-  // Controller-only. A successful write alone never commits effective state.
-  Reply writeAdaptive(const sdk::OdinAdaptiveFilterParam& value) {
-    Command c;
-    c.kind = CommandKind::SetAdaptive;
-    c.timeout_ms = snapshot().command_timeout_ms;
-    c.adaptive = value;
-    auto reply = sdk->execute(handle, c);
-    if (!reply.ok())
-      return reply;
-    c.kind = CommandKind::GetAdaptive;
-    reply = sdk->execute(handle, c);
-    if (reply.ok() && !sameAdaptive(reply.adaptive, value))
-      return failure("adaptive readback does not match requested values",
-                     sdk::OdinResult::kCommunicationError);
-    return reply;
-  }
-  // Runs on the controller: preserve the actual pre-write value independently
-  // from the last accepted configuration, including when no desired value exists.
-  Reply applyAdaptive(const sdk::OdinAdaptiveFilterParam& requested,
-                      std::optional<sdk::OdinAdaptiveFilterParam> baseline = {},
-                      bool keep_restore = false) {
-    sdk::OdinLidarFilterParams validation;
-    validation.has_adaptive = true;
-    validation.adaptive = requested;
-    validateFilters(validation);
-    Command c;
-    c.kind = CommandKind::GetAdaptive;
-    c.timeout_ms = snapshot().command_timeout_ms;
-    Reply previous;
-    if (baseline)
-      previous.adaptive = *baseline;
-    else
-      previous = sdk->execute(handle, c);
-    if (!previous.ok())
-      return previous;
-    pending_adaptive_restore = previous.adaptive;
-    auto changed = writeAdaptive(requested);
-    if (changed.ok()) {
-      desired_adaptive = changed.adaptive;
-      if (!keep_restore)
-        pending_adaptive_restore.reset();
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        cfg.initial_adaptive = changed.adaptive;
-      }
-      return changed;
-    }
-    auto restored = writeAdaptive(previous.adaptive);
-    if (!restored.ok()) {
-      disconnect();
-      std::lock_guard<std::mutex> lock(mutex);
-      state = "retrying";
-      last_error = "adaptive rollback could not be verified: " + restored.message;
-      // The failed reply must not expose unverified values as effective.
-      changed.adaptive = {};
-      changed.adaptive.cdf_percentile = changed.adaptive.outdoor_threshold = 0;
-    } else {
-      if (!keep_restore)
-        pending_adaptive_restore.reset();
-      changed.adaptive = previous.adaptive;
-      changed.filters.has_adaptive = true;
-      changed.filters.adaptive = previous.adaptive;
-    }
-    changed.message += restored.ok() ? "; previous adaptive values restored and verified"
-                                     : "; adaptive rollback unverified; device not ready";
-    return changed;
-  }
   void invalidateLocked() {
     ++generation;
     clock.reset();
@@ -410,7 +303,7 @@ struct DeviceDriver::Impl {
       auto& r = *pair.second;
       r.queue.clear();
       ++r.decode_generation;
-      r.have_sequence = false;
+      r.substreams.clear();
       r.last_publish = {};
       r.last_decoded_publish = {};
       r.last_wire_publish = {};
@@ -424,7 +317,6 @@ struct DeviceDriver::Impl {
     {
       std::lock_guard<std::mutex> lock(mutex);
       ready = false;
-      ptp_available = false;
       invalidateLocked();
       for (auto& p : streams) {
         p.second->status.subscribed = false;
@@ -436,7 +328,7 @@ struct DeviceDriver::Impl {
       handle = 0;
     }
   }
-  Reply connectDevice(bool keep_adaptive_restore = false) {
+  Reply connectDevice() {
     const auto settings = snapshot();
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -474,9 +366,9 @@ struct DeviceDriver::Impl {
     if (!handle)
       return failure("SDK connection failed", sdk::OdinResult::kCommunicationError);
     sdk->callbacks(handle, [this](Channel ch, Packet p) { enqueue(ch, std::move(p)); });
-    return configureDevice(settings, keep_adaptive_restore);
+    return configureDevice(settings);
   }
-  Reply configureDevice(const DeviceSettings& settings, bool keep_adaptive_restore) {
+  Reply configureDevice(const DeviceSettings& settings) {
     {
       std::lock_guard<std::mutex> lock(mutex);
       state = "configuring";
@@ -503,9 +395,9 @@ struct DeviceDriver::Impl {
     for (const auto& pair : settings.streams)
       validateStream(pair.first, pair.second, r.capabilities);
     if (settings.slam_world && settings.streams.at(Channel::kSlamPoint).enabled) {
-      auto dependency = settings.streams.at(Channel::kOdomLF);
+      auto dependency = settings.streams.at(Channel::kOdom);
       dependency.enabled = true;
-      validateStream(Channel::kOdomLF, dependency, r.capabilities);
+      validateStream(Channel::kOdom, dependency, r.capabilities);
     }
     c.kind = CommandKind::SetDeviceMode;
     c.mode = 0;
@@ -520,17 +412,9 @@ struct DeviceDriver::Impl {
       if (!r.ok())
         return r;
     }
-    // Keep a pending restore until the complete initialization succeeds. A
-    // later stream/start failure must not lose the recovery obligation.
-    const auto restore = pending_adaptive_restore ? pending_adaptive_restore : desired_adaptive;
-    if (restore) {
-      r = writeAdaptive(*restore);
-      if (!r.ok())
-        return r;
-    }
     for (auto ch : channels()) {
       auto s = settings.streams.at(ch);
-      bool dependency = ch == Channel::kOdomLF && settings.slam_world &&
+      bool dependency = ch == Channel::kOdom && settings.slam_world &&
                         settings.streams.at(Channel::kSlamPoint).enabled;
       if (!s.enabled && !dependency)
         continue;
@@ -541,15 +425,8 @@ struct DeviceDriver::Impl {
                       std::to_string(static_cast<int>(r.code)) + ")";
         return r;
       }
-      bool subscribed = true;
-      if (ch == Channel::kTelemetry) {
-        c.kind = CommandKind::ChannelInfo;
-        c.channel = ch;
-        auto actual = sdk->execute(handle, c);
-        subscribed = actual.ok() && actual.channel.subscribed;
-      }
       std::lock_guard<std::mutex> lock(mutex);
-      streams.at(ch)->status.subscribed = subscribed;
+      streams.at(ch)->status.subscribed = true;
     }
     c.kind = CommandKind::SetDeviceMode;
     {
@@ -567,11 +444,9 @@ struct DeviceDriver::Impl {
       last_error.clear();
       ++reconnects;
     }
-    if (!keep_adaptive_restore)
-      pending_adaptive_restore.reset();
     return r;
   }
-  Reply applySettings(const DeviceSettings& candidate, bool keep_adaptive_restore = false) {
+  Reply applySettings(const DeviceSettings& candidate) {
     auto previous = snapshot();
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -585,7 +460,7 @@ struct DeviceDriver::Impl {
     }
     Reply r;
     try {
-      r = connectDevice(keep_adaptive_restore);
+      r = connectDevice();
     } catch (const std::exception& e) {
       r = failure(e.what());
     }
@@ -598,7 +473,7 @@ struct DeviceDriver::Impl {
     }
     Reply restored;
     try {
-      restored = connectDevice(keep_adaptive_restore);
+      restored = connectDevice();
     } catch (const std::exception& e) {
       restored = failure(e.what());
     }
@@ -663,7 +538,7 @@ struct DeviceDriver::Impl {
         }
       } else if (connected && now >= health) {
         Command c;
-        c.kind = CommandKind::GetDeviceMode;
+        c.kind = CommandKind::FirmwareVersion;
         c.timeout_ms = snapshot().command_timeout_ms;
         auto r = sdk->execute(handle, c);
         if (!r.ok()) {
@@ -672,9 +547,6 @@ struct DeviceDriver::Impl {
           last_error = r.message;
           state = "retrying";
           next = now + std::chrono::seconds(1);
-        } else {
-          std::lock_guard<std::mutex> lock(mutex);
-          operating_mode = r.mode;
         }
         if (r.ok()) {
           bool stalled = false;
@@ -684,10 +556,10 @@ struct DeviceDriver::Impl {
             if (operating_mode == 1 && (wall - connected_at).toSec() > 10) {
               for (auto ch : channels()) {
                 bool required =
-                    cfg.streams.at(ch).enabled || (ch == Channel::kOdomLF && cfg.slam_world &&
+                    cfg.streams.at(ch).enabled || (ch == Channel::kOdom && cfg.slam_world &&
                                                    cfg.streams.at(Channel::kSlamPoint).enabled);
                 const auto& received = streams.at(ch)->last_receive;
-                if (required && ch != Channel::kTelemetry &&
+                if (required &&
                     (received.isZero() || (wall - received).toSec() > 10)) {
                   stalled = true;
                   last_error = channelName(ch) + " data timeout";
@@ -703,14 +575,6 @@ struct DeviceDriver::Impl {
             next = now + std::chrono::seconds(1);
             r = failure(last_error, sdk::OdinResult::kCommunicationError);
           }
-        }
-        if (r.ok()) {
-          c.kind = CommandKind::Ptp;
-          r = sdk->execute(handle, c);
-          std::lock_guard<std::mutex> lock(mutex);
-          ptp_available = r.ok();
-          if (r.ok())
-            last_ptp = r.ptp;
         }
         health = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       }
@@ -736,8 +600,6 @@ struct DeviceDriver::Impl {
       auto& r = *streams.at(ch);
       const auto& s = cfg.streams.at(ch);
       r.last_receive = ros::WallTime::now();
-      if (ch == Channel::kTelemetry)
-        r.status.subscribed = true;
       r.status.receiving = true;
       ++r.status.received;
       if (!s.enabled)
@@ -747,7 +609,8 @@ struct DeviceDriver::Impl {
       // duplicates, invalid timestamps and reordered packets cannot alter time.
       auto next_clock = clock;
       bool reset = false;
-      auto stamp = next_clock.map(ch, packetTimestamp(p), received, reset);
+      const auto substream = packetSubstream(p);
+      auto stamp = next_clock.map(ch, substream, packetTimestampNs(p), received, reset);
       if (!stamp) {
         if (received.isZero())
           ++r.status.invalid_packets;
@@ -756,13 +619,14 @@ struct DeviceDriver::Impl {
         return;
       }
       const auto sequence = packetSequence(p);
+      auto& previous = r.substreams[substream];
       if (sequence && !reset) {
-        uint32_t delta = *sequence - r.sequence;
-        if (r.have_sequence && (delta == 0 || delta >= 0x80000000u)) {
+        uint32_t delta = *sequence - previous.sequence;
+        if (previous.have_sequence && (delta == 0 || delta >= 0x80000000u)) {
           ++r.status.out_of_order;
           return;
         }
-        if (r.have_sequence && delta > 1 && delta < 0x80000000u) {
+        if (previous.have_sequence && delta > 1 && delta < 0x80000000u) {
           r.status.sequence_gaps += delta - 1;
           ++r.decode_generation;
           if (isCamera(ch)) {
@@ -777,7 +641,7 @@ struct DeviceDriver::Impl {
           auto& stream = *v.second;
           stream.queue.clear();
           ++stream.decode_generation;
-          stream.have_sequence = false;
+          stream.substreams.clear();
           stream.last_publish = {};
           stream.last_decoded_publish = {};
           stream.last_wire_publish = {};
@@ -788,8 +652,9 @@ struct DeviceDriver::Impl {
       }
       clock = std::move(next_clock);
       if (sequence) {
-        r.sequence = *sequence;
-        r.have_sequence = true;
+        auto& current = r.substreams[substream];
+        current.sequence = *sequence;
+        current.have_sequence = true;
       }
       Envelope value;
       value.channel = ch;
@@ -998,8 +863,10 @@ void DeviceDriver::Impl::process(const Envelope& e) {
     decode_generation = e.decode_generation;
     if (isCamera(e.channel) && decode_generation != r.decode_generation)
       return;
-    if (settings.streams.at(e.channel).publish_rate > 0 && !r.last_publish.isZero() &&
-        (ros::WallTime::now() - r.last_publish).toSec() <
+    const auto last = e.channel == Channel::kOdom
+                          ? r.substreams[packetSubstream(e.packet)].last_publish : r.last_publish;
+    if (settings.streams.at(e.channel).publish_rate > 0 && !last.isZero() &&
+        (ros::WallTime::now() - last).toSec() <
             1 / settings.streams.at(e.channel).publish_rate) {
       // Video must still consume every frame so references remain usable.
       if (!isCamera(e.channel))
@@ -1027,51 +894,69 @@ void DeviceDriver::Impl::process(const Envelope& e) {
       break;
     case Channel::kImu: {
       const auto& packet = std::get<sdk::OdinImuPacket>(e.packet);
-      // SDK v2 emits one timestamped sample per callback, never synthesize intervals.
-      if (packet.samples.size() != 1)
-        throw std::runtime_error("SDK IMU callback must contain one timestamped sample");
-      publish(r.primary, imuMessage(packet.samples.front(), header));
+      publish(r.primary, imuMessage(imuSample(packet), header));
       break;
     }
-    case Channel::kOdomLF:
-    case Channel::kOdomHF: {
-      const auto& packet = std::get<sdk::OdinOdomPacket>(e.packet);
-      const auto type = e.channel == Channel::kOdomHF ? 1 : 0;
-      publish(r.raw_odom, odomPacket(packet, header, type));
-      for (const auto& data : packet.data)
-        publish(r.primary, odomMessage(data, header, settings));
+    case Channel::kOdom: {
+      const auto& envelope = std::get<OdomEnvelope>(e.packet);
+      const auto& packet = envelope.packet;
+      const auto type = envelope.source_type;
+      if (type == sdk::OdomSourceType::kOdom2ImuLow)
+        publish(r.odom_lf_sdk, odomPacket(packet, header, type));
+      else if (type == sdk::OdomSourceType::kOdom2ImuHigh)
+        publish(r.odom_hf_sdk, odomPacket(packet, header, type));
+      for (const auto& data : odomSamples(packet)) {
+        switch (type) {
+          case sdk::OdomSourceType::kOdom2ImuLow: {
+            const auto child = settings.streams.at(Channel::kImu).frame;
+            publish(r.odom_lf, odomMessage(data, header, settings, child));
+            if (settings.broadcast_tf) {
+              const auto transform = odomToTransform(data, header, settings, s.frame, child);
+              publications.emplace_back([this, transform] { broadcaster.sendTransform(transform); });
+            }
+            break;
+          }
+          case sdk::OdomSourceType::kOdom2ImuHigh:
+            publish(r.odom_hf, odomMessage(data, header, settings,
+                                          settings.streams.at(Channel::kImu).frame));
+            break;
+          case sdk::OdomSourceType::kLidar2Camera:
+          case sdk::OdomSourceType::kLidar2Imu: {
+            auto extrinsic_header = header;
+            extrinsic_header.frame_id = prefixedFrame(settings, settings.streams.at(Channel::kRawPoint).frame);
+            const bool camera = type == sdk::OdomSourceType::kLidar2Camera;
+            const auto child = settings.streams.at(camera ? Channel::kImage0 : Channel::kImu).frame;
+            publish(camera ? r.odom_lidar2cam : r.odom_lidar2imu,
+                    odomMessage(data, extrinsic_header, settings, child));
+            break;
+          }
+          case sdk::OdomSourceType::kOdom2Map:
+            if (settings.broadcast_tf) {
+              const auto transform = odomToTransform(data, header, settings, s.frame, "map");
+              publications.emplace_back([this, transform] { broadcaster.sendTransform(transform); });
+            }
+            break;
+          default: throw std::runtime_error("unknown odometry source type");
+        }
+      }
       break;
     }
-    case Channel::kTf: {
-      auto transform = tfMessage(std::get<sdk::OdinTfPacket>(e.packet), header, settings);
-      tf2_msgs::TFMessage message;
-      message.transforms.push_back(transform);
-      publish(r.primary, message);
-      if (settings.broadcast_tf)
-        publications.emplace_back([this, transform] { broadcaster.sendTransform(transform); });
-      break;
-    }
-    case Channel::kTelemetry:
-      publish(r.primary, telemetryMessage(std::get<sdk::OdinTelemetryPacket>(e.packet), header));
-      break;
     case Channel::kImage0:
     case Channel::kImage1: {
-      const auto& packet = std::get<sdk::OdinCameraPacket>(e.packet);
-      if (packet.format != s.mode.format)
-        throw std::runtime_error("camera callback format differs from configured codec");
+      const auto& packet = std::get<sdk::OdinImagePacket>(e.packet);
       if (s.publish_encoded) {
         msg::EncodedFrame out;
         out.header = header;
-        out.device_timestamp_ns = packet.timestamp;
+        out.device_timestamp_ns = packetTimestampNs(e.packet);
         out.frame_count = packet.frame_count;
-        out.format = static_cast<uint8_t>(packet.format);
-        out.width = packet.width;
-        out.height = packet.height;
-        out.is_keyframe = cameraKeyframe(packet);
+        out.format = msg::EncodedFrame::MJPEG;
+        out.width = s.mode.width;
+        out.height = s.mode.height;
+        out.is_keyframe = true;
         out.data = packet.payload;
         publish(r.encoded, std::move(out));
       }
-      if (packet.format == sdk::OdinDataFormat::kImageMjpeg) {
+      {
         sensor_msgs::CompressedImage out;
         out.header = header;
         out.format = "bgr8; jpeg compressed bgr8";
@@ -1113,8 +998,10 @@ void DeviceDriver::Impl::process(const Envelope& e) {
   if (isCamera(e.channel) && e.decode_generation != r.decode_generation)
     return;
   const auto now = ros::WallTime::now();
-  if (!isCamera(e.channel) && s.publish_rate > 0 && !r.last_publish.isZero() &&
-      (now - r.last_publish).toSec() < 1 / s.publish_rate)
+  auto& last = e.channel == Channel::kOdom
+                   ? r.substreams[packetSubstream(e.packet)].last_publish : r.last_publish;
+  if (!isCamera(e.channel) && s.publish_rate > 0 && !last.isZero() &&
+      (now - last).toSec() < 1 / s.publish_rate)
     return;
   bool sent = !publications.empty();
   // Encoded access units must retain their reference chain. Only independent
@@ -1133,8 +1020,10 @@ void DeviceDriver::Impl::process(const Envelope& e) {
     return;
   if (isCamera(e.channel)) {
     cameraPublished(r, DecodeContext{header, e.generation, e.decode_generation, e.wall_received});
-  } else
+  } else {
     ++r.status.published;
+    last = now;
+  }
   r.last_publish = ros::WallTime::now();
   r.status.last_publish_latency_ms =
       std::max(0.0, (r.last_publish - e.wall_received).toSec() * 1000);
@@ -1152,8 +1041,6 @@ void DeviceDriver::Impl::publishStatus() {
     out.reconnects = reconnects;
     out.clock_resets = clock.resets();
     out.covariance_configured = cfg.covariance_configured;
-    out.ptp_available = ptp_available;
-    out.ptp = ptp(last_ptp);
     for (auto ch : channels()) {
       auto& r = *streams.at(ch);
       auto status = r.status;
@@ -1179,13 +1066,8 @@ void DeviceDriver::Impl::diagnose(diagnostic_updater::DiagnosticStatusWrapper& d
   d.add("sdk_version", sdk::GetSdkVersion());
   d.add("reconnects", reconnects);
   d.add("clock_resets", clock.resets());
-  d.add("ptp_available", ptp_available);
-  if (ptp_available) {
-    d.add("ptp_state", last_ptp.sync_state);
-    d.add("ptp_offset_ns", last_ptp.offset_ns);
-  }
   if (ready && !cfg.covariance_configured &&
-      (cfg.streams.at(Channel::kOdomLF).enabled || cfg.streams.at(Channel::kOdomHF).enabled))
+      cfg.streams.at(Channel::kOdom).enabled)
     d.mergeSummary(diagnostic_msgs::DiagnosticStatus::WARN,
                    "using conservative odometry covariance placeholders");
   for (auto ch : channels()) {
@@ -1204,9 +1086,7 @@ void DeviceDriver::Impl::diagnose(diagnostic_updater::DiagnosticStatusWrapper& d
       d.add(name + "/cpu_fallback_reason", r.decoder_info.fallback_reason);
       const auto& settings = cfg.streams.at(ch);
       const auto format = settings.mode.format;
-      const bool compressed = format == sdk::OdinDataFormat::kImageMjpeg ||
-                              format == sdk::OdinDataFormat::kImageH264 ||
-                              format == sdk::OdinDataFormat::kImageH265;
+      const bool compressed = format == sdk::OdinDataFormat::kImageMjpeg;
       if (ready && settings.enabled && settings.publish_decoded && compressed &&
           r.decoder_active && r.decoder_info.backend.rfind("cpu/", 0) == 0 &&
           !r.decoder_info.hardware_active)
@@ -1233,7 +1113,7 @@ void DeviceDriver::Impl::diagnose(diagnostic_updater::DiagnosticStatusWrapper& d
 msg::DeviceConfig DeviceDriver::Impl::dynamicSnapshot() {
   auto c = snapshot();
   msg::DeviceConfig v;
-#define READ_DYNAMIC(name, channel)                          \
+#define READ_DYNAMIC(name, channel) \
   v.name##_enabled = c.streams.at(Channel::channel).enabled; \
   v.name##_publish_rate = c.streams.at(Channel::channel).publish_rate
   READ_DYNAMIC(raw_point, kRawPoint);
@@ -1241,143 +1121,27 @@ msg::DeviceConfig DeviceDriver::Impl::dynamicSnapshot() {
   READ_DYNAMIC(camera0, kImage0);
   READ_DYNAMIC(camera1, kImage1);
   READ_DYNAMIC(imu, kImu);
-  READ_DYNAMIC(odom_lf, kOdomLF);
-  READ_DYNAMIC(odom_hf, kOdomHF);
-  READ_DYNAMIC(tf, kTf);
-  READ_DYNAMIC(telemetry, kTelemetry);
+  READ_DYNAMIC(odom, kOdom);
 #undef READ_DYNAMIC
-  v.apply_filters = false;
-  v.apply_adaptive = false;
-  v.confidence_threshold = 0;
-  v.min_depth = 150;
-  v.cdf_percentile = 7000;
-  v.outdoor_threshold = 3000;
-  if (c.initial_adaptive) {
-    v.cdf_percentile = c.initial_adaptive->cdf_percentile;
-    v.outdoor_threshold = c.initial_adaptive->outdoor_threshold;
-  }
   return v;
 }
 void DeviceDriver::Impl::reconfigure(msg::DeviceConfig& v, uint32_t) {
-  if (dynamic_initializing) {
-    v = last_dynamic;
-    return;
-  }
-  // Validate the complete batch before reconnecting any streams. Deprecated
-  // controls must never partially apply a mixed stream/filter request.
-  if (v.apply_filters || v.confidence_threshold != last_dynamic.confidence_threshold ||
-      v.min_depth != last_dynamic.min_depth) {
-    ROS_WARN_STREAM(snapshot().name
-                    << " dynamic configuration failed: UNSUPPORTED_FILTER: deprecated "
-                       "confidence/min_depth/apply_filters controls; use apply_adaptive");
-    v = last_dynamic;
-    return;
-  }
-  if (v.apply_adaptive && (v.cdf_percentile < 1 || v.cdf_percentile > 10000)) {
-    ROS_WARN_STREAM(snapshot().name
-                    << " dynamic configuration failed: cdf_percentile must be 1..10000");
-    v = last_dynamic;
-    return;
-  }
+  if (dynamic_initializing) { v = last_dynamic; return; }
   auto candidate = snapshot();
-#define WRITE_DYNAMIC(name, channel)                  \
-  {                                                   \
-    auto& s = candidate.streams.at(Channel::channel); \
-    s.enabled = v.name##_enabled;                     \
-    s.publish_rate = v.name##_publish_rate;           \
-  }
+#define WRITE_DYNAMIC(name, channel) \
+  candidate.streams.at(Channel::channel).enabled = v.name##_enabled; \
+  candidate.streams.at(Channel::channel).publish_rate = v.name##_publish_rate
   WRITE_DYNAMIC(raw_point, kRawPoint);
   WRITE_DYNAMIC(slam_point, kSlamPoint);
   WRITE_DYNAMIC(camera0, kImage0);
   WRITE_DYNAMIC(camera1, kImage1);
   WRITE_DYNAMIC(imu, kImu);
-  WRITE_DYNAMIC(odom_lf, kOdomLF);
-  WRITE_DYNAMIC(odom_hf, kOdomHF);
-  WRITE_DYNAMIC(tf, kTf);
-  WRITE_DYNAMIC(telemetry, kTelemetry);
+  WRITE_DYNAMIC(odom, kOdom);
 #undef WRITE_DYNAMIC
-  Reply r;
-  r = runControl([this, candidate, v] {
-    auto previous = snapshot();
-    auto current = previous;
-    bool needs_update = false;
-    for (auto ch : channels()) {
-      needs_update |= current.streams.at(ch).enabled != candidate.streams.at(ch).enabled ||
-                      current.streams.at(ch).publish_rate != candidate.streams.at(ch).publish_rate;
-      current.streams.at(ch).enabled = candidate.streams.at(ch).enabled;
-      current.streams.at(ch).publish_rate = candidate.streams.at(ch).publish_rate;
-    }
-    Reply reply;
-    const bool mixed_adaptive = needs_update && v.apply_adaptive;
-    std::optional<sdk::OdinAdaptiveFilterParam> batch_baseline;
-    if (mixed_adaptive) {
-      // Capture the physical pre-batch value before a stream reconnect can
-      // replay the last accepted desired value. Reject invalid streams before
-      // acquiring a recovery obligation.
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (const auto& p : current.streams)
-          validateStream(p.first, p.second, capabilities);
-      }
-      Command c;
-      c.kind = CommandKind::GetAdaptive;
-      c.timeout_ms = current.command_timeout_ms;
-      reply = sdk->execute(handle, c);
-      if (!reply.ok())
-        return reply;
-      batch_baseline = reply.adaptive;
-      pending_adaptive_restore = batch_baseline;
-    }
-    if (needs_update)
-      reply = applySettings(current, mixed_adaptive);
-    if (reply.ok() && v.apply_adaptive) {
-      reply = applyAdaptive(
-          {static_cast<uint16_t>(v.cdf_percentile), static_cast<uint16_t>(v.outdoor_threshold)},
-          batch_baseline, mixed_adaptive);
-      if (!reply.ok() && needs_update) {
-        // Restore the previous stream configuration even if adaptive recovery
-        // keeps the connection unavailable. Do not roll back to the candidate
-        // again when this recovery connection fails.
-        disconnect();
-        {
-          std::lock_guard<std::mutex> lock(mutex);
-          cfg = previous;
-        }
-        Reply restored;
-        try {
-          restored = connectDevice(true);
-        } catch (const std::exception& e) {
-          restored = failure(e.what());
-        }
-        if (!restored.ok()) {
-          disconnect();
-          std::lock_guard<std::mutex> lock(mutex);
-          state = "retrying";
-          last_error = "dynamic rollback failed: " + restored.message;
-          reply.message += "; stream rollback awaiting verified reconnect";
-        }
-      }
-    }
-    if (mixed_adaptive) {
-      // Both candidate and rollback reconnects retain the baseline. Only a
-      // completely initialized connection proves that this batch has either
-      // committed or restored the old stream/physical adaptive state.
-      bool recovered;
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        recovered = ready;
-      }
-      if (recovered)
-        pending_adaptive_restore.reset();
-    }
-    return reply;
-  });
-  if (!r.ok()) {
-    ROS_WARN_STREAM(snapshot().name << " dynamic configuration failed: " << r.message);
+  const auto reply = runControl([this, candidate] { return applySettings(candidate); });
+  if (!reply.ok()) {
+    ROS_WARN_STREAM(snapshot().name << " dynamic configuration failed: " << reply.message);
     v = dynamicSnapshot();
-  } else {
-    v.apply_filters = false;
-    v.apply_adaptive = false;
   }
   last_dynamic = v;
 }
@@ -1410,28 +1174,6 @@ void DeviceDriver::Impl::registerServices() {
     }
     return true;
   });
-  service<msg::GetChannelConfig>("get_channel_config", [this](auto& in, auto& out) {
-    if (!isKnownChannel(in.channel)) {
-      out.result = result(failure("unknown channel"));
-      return true;
-    }
-    auto ch = static_cast<Channel>(in.channel);
-    Command c;
-    c.kind = CommandKind::ChannelInfo;
-    c.channel = ch;
-    auto r = command(c);
-    out.result = result(r);
-    out.effective = streamMessage(ch, snapshot().streams.at(ch));
-    out.subscribed = r.channel.subscribed;
-    out.destination_port = r.channel.dst_port;
-    out.resolution_id = r.channel.resolution_id;
-    out.fps_id = r.channel.fps_id;
-    if (r.ok()) {
-      out.effective.transport = static_cast<uint8_t>(r.channel.transport_mode);
-      out.effective.format = static_cast<uint8_t>(r.channel.format);
-    }
-    return true;
-  });
   service<msg::SetStream>("set_stream", [this](auto& in, auto& out) {
     if (!isKnownChannel(in.config.channel)) {
       out.result = result(failure("unknown channel"));
@@ -1461,138 +1203,36 @@ void DeviceDriver::Impl::registerServices() {
     }
     return true;
   });
-  auto modes = [this](const std::string& name, CommandKind get, CommandKind set, uint8_t maximum) {
-    service<msg::GetMode>("get_" + name, [this, get](auto&, auto& out) {
-      Command c;
-      c.kind = get;
-      auto r = command(c);
-      out.result = result(r);
-      out.mode = r.mode;
-      return true;
-    });
-    service<msg::SetMode>("set_" + name, [this, get, set, maximum](auto& in, auto& out) {
+  auto setter = [this](const std::string& name, CommandKind kind, uint8_t maximum) {
+    service<msg::SetMode>(name, [this, kind, maximum](auto& in, auto& out) {
       if (in.mode > maximum) {
         out.result = result(failure("mode out of range"));
         return true;
       }
-      auto r = runControl([this, get, set, mode = in.mode] {
+      const auto reply = runControl([this, kind, value = in.mode] {
         Command c;
-        c.kind = get;
+        c.kind = kind;
+        c.mode = value;
         c.timeout_ms = snapshot().command_timeout_ms;
-        auto old = sdk->execute(handle, c);
-        if (!old.ok())
-          return old;
-        c.kind = set;
-        c.mode = mode;
-        auto reply = sdk->execute(handle, c);
-        if (reply.ok()) {
-          c.kind = get;
-          reply = sdk->execute(handle, c);
-        }
-        if (!reply.ok()) {
-          c.kind = set;
-          c.mode = old.mode;
-          auto restored = sdk->execute(handle, c);
-          reply.mode = old.mode;
-          if (!restored.ok()) {
-            disconnect();
-            std::lock_guard<std::mutex> lock(mutex);
-            state = "retrying";
-            last_error = "mode rollback failed";
-          }
-          reply.message += restored.ok() ? "; previous mode restored" : "; rollback failed";
-          return reply;
-        }
-        {
+        auto r = sdk->execute(handle, c);
+        if (r.ok()) {
           std::lock_guard<std::mutex> lock(mutex);
-          if (set == CommandKind::SetDeviceMode)
-            operating_mode = reply.mode;
-          if (set == CommandKind::SetSensorMode)
-            cfg.sensor_mode = reply.mode;
+          if (kind == CommandKind::SetDeviceMode) operating_mode = value;
+          else cfg.sensor_mode = value;
         }
-        if (set == CommandKind::SetSyncMode)
-          reply.message = "persisted; reboot required to take effect";
-        return reply;
+        return r;
       });
-      out.effective_mode = r.mode;
-      out.result = result(r);
+      out.result = result(reply);
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        out.effective_mode = kind == CommandKind::SetDeviceMode
+                                 ? operating_mode : cfg.sensor_mode.value_or(0);
+      }
       return true;
     });
   };
-  modes("device_mode", CommandKind::GetDeviceMode, CommandKind::SetDeviceMode, 2);
-  modes("sensor_mode", CommandKind::GetSensorMode, CommandKind::SetSensorMode, 3);
-  modes("sync_mode", CommandKind::GetSyncMode, CommandKind::SetSyncMode, 1);
-  service<msg::GetFilters>("get_filters", [this](auto&, auto& out) {
-    Command c;
-    c.kind = CommandKind::GetAdaptive;
-    auto r = command(c);
-    if (r.ok()) {
-      r.filters.has_adaptive = true;
-      r.filters.adaptive = r.adaptive;
-      r.message = "adaptive parameters only; confidence and range filters are unsupported";
-    }
-    out.result = result(r);
-    out.filters = filters(r.filters);
-    return true;
-  });
-  service<msg::SetFilters>("set_filters", [this](auto& in, auto& out) {
-    Reply r;
-    try {
-      auto f = filters(in.filters);
-      validateFilters(f);
-      r = runControl([this, f] { return applyAdaptive(f.adaptive); });
-    } catch (const std::exception& e) {
-      r = failure(e.what());
-    }
-    if (r.ok()) {
-      r.filters.has_adaptive = true;
-      r.filters.adaptive = r.adaptive;
-    }
-    out.result = result(r);
-    out.effective = filters(r.filters);
-    {
-      boost::recursive_mutex::scoped_lock lock(dynamic_mutex);
-      last_dynamic = dynamicSnapshot();
-      dynamic->updateConfig(last_dynamic);
-    }
-    return true;
-  });
-  service<msg::GetAdaptive>("get_adaptive", [this](auto&, auto& out) {
-    Command c;
-    c.kind = CommandKind::GetAdaptive;
-    auto r = command(c);
-    out.result = result(r);
-    out.cdf_percentile = r.ok() ? r.adaptive.cdf_percentile : 0;
-    out.outdoor_threshold = r.ok() ? r.adaptive.outdoor_threshold : 0;
-    return true;
-  });
-  service<msg::SetAdaptive>("set_adaptive", [this](auto& in, auto& out) {
-    if (in.cdf_percentile < 1 || in.cdf_percentile > 10000) {
-      out.result = result(failure("cdf_percentile must be 1..10000"));
-      return true;
-    }
-    auto r = runControl([this, percentile = in.cdf_percentile, threshold = in.outdoor_threshold] {
-      return applyAdaptive({percentile, threshold});
-    });
-    const bool verified = r.ok() || r.filters.has_adaptive;
-    out.effective_cdf_percentile = verified ? r.adaptive.cdf_percentile : 0;
-    out.effective_outdoor_threshold = verified ? r.adaptive.outdoor_threshold : 0;
-    out.result = result(r);
-    {
-      boost::recursive_mutex::scoped_lock lock(dynamic_mutex);
-      last_dynamic = dynamicSnapshot();
-      dynamic->updateConfig(last_dynamic);
-    }
-    return true;
-  });
-  service<msg::GetPtpStatus>("get_ptp_status", [this](auto&, auto& out) {
-    Command c;
-    c.kind = CommandKind::Ptp;
-    auto r = command(c);
-    out.result = result(r);
-    out.status = ptp(r.ptp);
-    return true;
-  });
+  setter("set_device_mode", CommandKind::SetDeviceMode, 2);
+  setter("set_sensor_mode", CommandKind::SetSensorMode, 3);
   service<msg::GetNetwork>("get_network", [this](auto&, auto& out) {
     Command c;
     c.kind = CommandKind::GetNetwork;
@@ -1642,7 +1282,7 @@ void DeviceDriver::Impl::registerServices() {
         c.kind = kind;
         c.timeout_ms = snapshot().command_timeout_ms;
         auto reply = sdk->execute(handle, c);
-        if (reply.ok() && (kind == CommandKind::Reboot || kind == CommandKind::ResetPose)) {
+        if (reply.ok() && kind == CommandKind::Reboot) {
           disconnect();
           std::lock_guard<std::mutex> lock(mutex);
           if (kind == CommandKind::Reboot && pending_network) {
@@ -1660,20 +1300,7 @@ void DeviceDriver::Impl::registerServices() {
       return true;
     });
   };
-  simple("reset_initial_pose", CommandKind::ResetPose, false);
-  simple("restore_defaults", CommandKind::Restore, true);
   simple("reboot", CommandKind::Reboot, false);
-  service<msg::SendAlgoData>("send_algo_data", [this](auto& in, auto& out) {
-    if (in.data.empty() || in.data.size() > 256 * 1024) {
-      out.result = result(failure("algorithm payload must be 1..262144 bytes"));
-      return true;
-    }
-    Command c;
-    c.kind = CommandKind::Algo;
-    c.bytes = in.data;
-    out.result = result(command(c));
-    return true;
-  });
   service<msg::StartFileTransfer>("start_file_transfer", [this](auto& in, auto& out) {
     if (in.direction > 1 || in.file_type > 3 || (in.direction == 0 && in.file_type == 3) ||
         in.path.empty() || in.path.front() != '/') {
@@ -1691,7 +1318,6 @@ void DeviceDriver::Impl::registerServices() {
     c.upload = in.direction == 1;
     c.file_type = static_cast<sdk::OdinFileType>(in.file_type);
     c.path = in.path;
-    c.timeout_ms = in.timeout_ms ? in.timeout_ms : 5000;
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (!ready || file_busy || stopping) {

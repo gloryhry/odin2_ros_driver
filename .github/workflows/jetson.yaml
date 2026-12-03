@@ -2,13 +2,13 @@ name: Jetson GA image matrix and GHCR release
 on:
   pull_request:
   push:
-    branches: [main, master]
+    branches: [main, master, odin2-v2.0.3_20260518]
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: odin2-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  group: odin2-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   catalog:
@@ -60,7 +60,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            io.odin2.sdk.version=3.3.0_20260822
+            io.odin2.sdk.version=2.0.3_20260518
             io.odin2.jetpack=${{ matrix.jetpack }}
             io.odin2.target.l4t=${{ matrix.l4t }}
           provenance: mode=max

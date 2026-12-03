@@ -7,6 +7,4 @@ string last_error
 uint64 reconnects
 uint64 clock_resets
 bool covariance_configured
-bool ptp_available
-odin2_ros_driver/PtpStatus ptp
 odin2_ros_driver/ChannelStatus[] channels

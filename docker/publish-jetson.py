@@ -13,17 +13,36 @@ support = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(support)
 
 
-def image_tags(repository, row, revision, ref):
+def branch_tag(ref):
+    sdk = re.fullmatch(r"odin2-v([0-9A-Za-z._-]+)", ref)
+    if sdk:
+        return "sdk-" + sdk[1]
+    sanitized = re.sub(r"[^0-9A-Za-z._-]+", "-", ref).strip(".-")
+    if not sanitized:
+        raise ValueError("Invalid branch name for image tag: " + ref)
+    return sanitized
+
+
+def image_tags(repository, row, revision, ref, ref_type=None):
     templates = support.catalog()["image_tags"]
     values = dict(row, revision=revision)
-    tags = [repository + ":" + templates[key].format(**values) for key in ("l4t", "revision")]
     release = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)", ref)
-    if release:
+    is_tag = ref_type == "tag" or (ref_type is None and release is not None)
+    is_default_branch = (not is_tag) and ref in ("", "main", "master")
+    if not is_tag and not is_default_branch:
+        prefix = branch_tag(ref)
+        tags = [repository + ":" + templates["release"].format(**dict(values, release=prefix)),
+                repository + ":" + templates["revision"].format(**values)]
+        if row["legacy_alias"]:
+            tags.append(repository + ":" + prefix)
+        return tags
+    tags = [repository + ":" + templates[key].format(**values) for key in ("l4t", "revision")]
+    if is_tag and release:
         tags.append(repository + ":" + templates["release"].format(**dict(values, release=release[1])))
     # Preserve the existing family alias contract (35.4.1 / 36.4.0).
     if row["legacy_alias"]:
         tags.append(repository + ":" + templates["legacy"])
-        if release:
+        if is_tag and release:
             tags.append(repository + ":" + release[1])
     return tags
 
@@ -59,8 +78,9 @@ def main():
         labels = config["config"]["Labels"]
         if labels["org.opencontainers.image.revision"] != revision or labels["io.odin2.target.l4t"] != row["l4t"]:
             raise ValueError("Image labels do not match the release contract")
-        ref = os.environ["GITHUB_REF_NAME"] if os.environ.get("GITHUB_REF_TYPE") == "tag" else ""
-        plans.append((source, image_tags(repository, row, revision, ref)))
+        ref_type = os.environ.get("GITHUB_REF_TYPE")
+        ref = os.environ.get("GITHUB_REF_NAME", "")
+        plans.append((source, image_tags(repository, row, revision, ref, ref_type=ref_type)))
     for source, tags in plans:
         command = ["docker", "buildx", "imagetools", "create"]
         for tag in tags:

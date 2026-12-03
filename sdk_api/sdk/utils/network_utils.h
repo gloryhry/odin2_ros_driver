@@ -55,25 +55,11 @@ void CloseSocket(SocketHandle sock);
 // If host_port is 0, OS will choose an available port
 SocketHandle CreateBroadcastSocket(const std::string& host_ip, uint16_t host_port = 0);
 
-// Create a UDP broadcast socket bound to INADDR_ANY (so it can receive
-// limited-broadcast replies whose destination is 255.255.255.255) while
-// pinning outbound datagrams to the network interface that owns host_ip via
-// SO_BINDTODEVICE. This is required when the target device is reachable only
-// through a non-default-route interface. On Linux, SO_BINDTODEVICE needs the
-// CAP_NET_RAW capability (run as root or grant cap_net_raw). If the interface
-// cannot be resolved or the option cannot be set, the socket still works but
-// falls back to default-route egress. Returns kInvalidSocket on failure.
-SocketHandle CreateBroadcastSocketForInterface(const std::string& host_ip, uint16_t host_port = 0);
-
 // =============================================================================
 // IP Address Utilities
 // =============================================================================
 
 std::vector<std::string> GetLocalIPAddresses();
-
-// Return the network interface name (e.g. "eth0") that owns host_ip, or an
-// empty string if it cannot be resolved. Always empty on Windows.
-std::string GetInterfaceNameForIp(const std::string& host_ip);
 
 bool IpStringToBytes(const std::string& ip, uint8_t* bytes_out);
 

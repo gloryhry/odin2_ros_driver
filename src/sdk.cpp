@@ -121,37 +121,26 @@ class LiveSdk final : public SdkFacade {
         h, [](const auto& v, void* u) { emit(v, u, Channel::kRawPoint); }, p);
     sdk::RegisterSlamCallback(
         h, [](const auto& v, void* u) { emit(v, u, Channel::kSlamPoint); }, p);
-    sdk::RegisterCameraCallback(h, [](const auto& v, void* u) { emit(v, u, Channel::kImage0); }, p);
-    sdk::RegisterCameraCallback2(
+    sdk::RegisterImageCallback(h, [](const auto& v, void* u) { emit(v, u, Channel::kImage0); }, p);
+    sdk::RegisterImageCallback2(
         h, [](const auto& v, void* u) { emit(v, u, Channel::kImage1); }, p);
     sdk::RegisterImuCallback(h, [](const auto& v, void* u) { emit(v, u, Channel::kImu); }, p);
     sdk::RegisterOdomCallback(
         h,
         [](const auto& v, sdk::OdomSourceType type, void* u) {
-          emit(v, u,
-               type == sdk::OdomSourceType::kOdom2ImuHigh ? Channel::kOdomHF : Channel::kOdomLF);
+          emit(OdomEnvelope{v, type}, u, Channel::kOdom);
         },
         p);
-    sdk::RegisterTfCallback(h, [](const auto& v, void* u) { emit(v, u, Channel::kTf); }, p);
-    sdk::RegisterTelemetryCallback(
-        h, [](const auto& v, void* u) { emit(v, u, Channel::kTelemetry); }, p);
   }
   Reply start(sdk::OdinDeviceHandle h, Channel c, const StreamSettings& s,
               uint32_t timeout_ms) override {
     Reply r;
-    const auto operation = c == Channel::kTelemetry
-                               ? "StartTelemetry(" + channelName(c) + ")"
-                               : "StartStream(" + channelName(c) + ", transport=" +
-                                     (s.transport == sdk::OdinTransportMode::kTcp ? "tcp" : "udp") +
-                                     ", timeout_ms=" + std::to_string(timeout_ms) + ")";
-    if (!h)
-      r.code = sdk::OdinResult::kNotInitialized;
-    else
-      r.code = c == Channel::kTelemetry
-                   ? sdk::StartTelemetry(h)
-                   : sdk::StartStream(h, c, s.transport, isCamera(c) ? &s.mode : nullptr, timeout_ms);
+    r.code = h ? sdk::StartStream(h, c, s.transport, isCamera(c) ? &s.mode : nullptr, timeout_ms)
+               : sdk::OdinResult::kNotInitialized;
     if (!r.ok())
-      r.message = operation + " failed: " + sdkError(r.code);
+      r.message = "StartStream(" + channelName(c) + ", transport=" +
+          (s.transport == sdk::OdinTransportMode::kTcp ? "tcp" : "udp") +
+          ", timeout_ms=" + std::to_string(timeout_ms) + ") failed: " + sdkError(r.code);
     return r;
   }
   Reply close(sdk::OdinDeviceHandle h, Channel c) override {
@@ -185,54 +174,14 @@ class LiveSdk final : public SdkFacade {
       case CommandKind::Capabilities:
         r.code = sdk::GetSensorCapability(h, r.capabilities, {}, c.timeout_ms);
         break;
-      case CommandKind::ChannelInfo:
-        r.code = sdk::GetChannelConfig(h, c.channel, r.channel, c.timeout_ms);
+      case CommandKind::FirmwareVersion:
+        r.code = sdk::GetFirmwareVersion(h, r.firmware, c.timeout_ms);
         break;
-      case CommandKind::GetDeviceMode: {
-        sdk::OdinDeviceMode m;
-        r.code = sdk::GetDeviceMode(h, m, c.timeout_ms);
-        if (r.ok())
-          r.mode = static_cast<uint8_t>(m);
-        break;
-      }
       case CommandKind::SetDeviceMode:
-        r.code = sdk::SetDeviceMode(h, static_cast<sdk::OdinDeviceMode>(c.mode), c.timeout_ms);
+        r.code = sdk::SetOperatingMode(h, static_cast<sdk::OdinOperatingMode>(c.mode), c.timeout_ms);
         break;
-      case CommandKind::GetSensorMode: {
-        sdk::OdinSensorMode m;
-        r.code = sdk::GetSensorMode(h, m, c.timeout_ms);
-        if (r.ok())
-          r.mode = static_cast<uint8_t>(m);
-        break;
-      }
       case CommandKind::SetSensorMode:
-        r.code = sdk::SetSensorMode(h, static_cast<sdk::OdinSensorMode>(c.mode), c.timeout_ms);
-        break;
-      case CommandKind::GetFilters:
-        r.code = sdk::GetFilterParam(h, r.filters, c.timeout_ms);
-        break;
-      case CommandKind::SetFilters:
-        r.code = sdk::SetFilterParam(h, c.filters, c.timeout_ms);
-        break;
-      case CommandKind::GetAdaptive:
-        r.code = sdk::GetAdaptiveParam(h, r.adaptive, c.timeout_ms);
-        break;
-      case CommandKind::SetAdaptive:
-        r.code = sdk::SetAdaptiveParam(h, c.adaptive, c.timeout_ms);
-        break;
-      case CommandKind::GetSyncMode: {
-        sdk::OdinTimeSyncMode m;
-        r.code = sdk::GetDefaultSyncMode(h, m, c.timeout_ms);
-        if (r.ok())
-          r.mode = static_cast<uint8_t>(m);
-        break;
-      }
-      case CommandKind::SetSyncMode:
-        r.code =
-            sdk::SetDefaultSyncMode(h, static_cast<sdk::OdinTimeSyncMode>(c.mode), c.timeout_ms);
-        break;
-      case CommandKind::Ptp:
-        r.code = sdk::GetPtpSyncStatus(h, r.ptp, c.timeout_ms);
+        r.code = sdk::SetSensorMode(h, c.mode, c.timeout_ms);
         break;
       case CommandKind::GetNetwork:
         r.code = sdk::GetNetworkAttribute(h, r.network, c.timeout_ms);
@@ -240,17 +189,8 @@ class LiveSdk final : public SdkFacade {
       case CommandKind::SetNetwork:
         r.code = sdk::SetNetworkAttribute(h, c.network, c.timeout_ms);
         break;
-      case CommandKind::ResetPose:
-        r.code = sdk::ResetInitialPose(h, c.timeout_ms);
-        break;
-      case CommandKind::Restore:
-        r.code = sdk::RestoreDefaultConfig(h, c.timeout_ms);
-        break;
       case CommandKind::Reboot:
         r.code = sdk::Reboot(h, c.timeout_ms);
-        break;
-      case CommandKind::Algo:
-        r.code = sdk::SendAlgoData(h, c.bytes.data(), c.bytes.size());
         break;
       case CommandKind::File: {
         {
@@ -259,7 +199,7 @@ class LiveSdk final : public SdkFacade {
         }
         try {
           r.code = c.upload ? sdk::SendFileToDevice(h, progress, c.file_type, c.path)
-                            : sdk::GetDeviceFile(h, progress, c.file_type, c.path, c.timeout_ms);
+                            : sdk::GetDeviceFile(h, progress, c.file_type, c.path);
         } catch (...) {
           std::lock_guard<std::mutex> lock(progress_mutex);
           progress_callbacks.erase(h);

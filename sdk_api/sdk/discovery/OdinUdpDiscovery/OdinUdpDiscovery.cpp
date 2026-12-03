@@ -4,7 +4,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <string>
 
 #include "../../protocol/OdinProtocol/OdinProtocol.hpp"
 
@@ -13,14 +12,6 @@ namespace sdk {
 
 namespace {
 constexpr const char* kContextKeyHostIp = "host_ip";
-
-std::string BytesToMacString(const uint8_t* bytes) {
-  if (bytes == nullptr) return "";
-  char buf[18] = {0};
-  snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x", bytes[0], bytes[1], bytes[2],
-           bytes[3], bytes[4], bytes[5]);
-  return std::string(buf);
-}
 }  // namespace
 
 static constexpr uint16_t kCmdIdDeviceQuery = 0x01;
@@ -67,7 +58,6 @@ bool OdinUdpDiscovery::ParseResponse(const uint8_t* data, size_t length,
   // Check if this is a discovery response
   // Minimum payload: status(1) + SN(16) + IP(4) = 21 bytes
   // Extended payload: + model(32) = 53 bytes
-  // Version 0x01 extension: + device_mac(6) = 59 bytes
   if (odin_pkt->GetCmdId() != kCmdIdDeviceQuery) return false;
   if (odin_pkt->GetCmdType() != OdinConst::kCmdTypeAck) return false;
   if (odin_pkt->GetPayloadSize() < 21) return false;
@@ -100,18 +90,10 @@ bool OdinUdpDiscovery::ParseResponse(const uint8_t* data, size_t length,
     if (model_null_pos != std::string::npos) model.resize(model_null_pos);
   }
 
-  // Parse device MAC (bytes 53-58, 6 bytes) if available
-  std::string mac;
-  if (odin_pkt->GetPayloadSize() >= 59) {
-    mac = BytesToMacString(payload + 53);
-  }
-
   device_out.network.ip_address = ip;
-  device_out.network.mac = mac;
   device_out.sn = sn;
   device_out.model = model;
-  // FIXME:
-  device_out.model = "ODIN2";
+  device_out.firmware_version = "1.0.0";
   device_out.connection = MTConnectionType::kEthernet;
 
   return true;

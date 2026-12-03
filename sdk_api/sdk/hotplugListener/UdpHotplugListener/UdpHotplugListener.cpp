@@ -5,7 +5,7 @@
 #include <arpa/inet.h>
 #endif
 
-#include "logger.h"
+#include "../../logger/logger.h"
 #include "../../utils/network_utils.h"
 
 namespace odin {
@@ -93,7 +93,8 @@ void UdpHotplugListener::WorkerThread() {
 
   while (running_.load()) {
     SendDiscoveryProbe();
-    CheckOfflineDevices();
+    // Note: Device offline detection is now handled by heartbeat mechanism in Odin2Device
+    // CheckOfflineDevices() is no longer called here
 
     // Sleep for polling interval (check running_ periodically for quick shutdown)
     uint32_t sleep_interval = 100;  // Check every 100ms
@@ -122,13 +123,8 @@ void UdpHotplugListener::SendDiscoveryProbe() {
     // Skip loopback
     if (host_ip.find("127.") == 0) continue;
 
-    // Create broadcast socket bound to INADDR_ANY (to receive limited-broadcast
-    // replies with destination 255.255.255.255) while pinning the egress to the
-    // NIC that owns host_ip via SO_BINDTODEVICE. This is required because the
-    // device may be reachable only through a non-default-route interface.
-    // The reply targets this socket's source port, so we send and receive on
-    // the same socket.
-    network::SocketHandle sock = network::CreateBroadcastSocketForInterface(host_ip);
+    // Create broadcast socket using shared utility
+    network::SocketHandle sock = network::CreateBroadcastSocket(host_ip);
     if (sock == network::kInvalidSocket) continue;
 
     // Build context for discovery
@@ -247,68 +243,19 @@ void UdpHotplugListener::HandleDiscoveredDevice(const DiscoveredDevice& device) 
   }
 }
 
-// Note: MarkDeviceOffline() has been removed.
-// Device offline detection is unified here: a device is considered offline when
-// its last_seen timestamp has not been refreshed (by discovery probes or by
-// successful heartbeats) within offline_timeout_ms_. This prevents network
-// cameras from being incorrectly marked offline while they are streaming and
-// therefore not answering discovery probes.
+// Note: CheckOfflineDevices() has been removed.
+// Device offline detection is now handled by heartbeat mechanism in Odin2Device.
+// When heartbeat fails, Odin2Device notifies OdinSdkImpl, which triggers on_detach callback.
 
-void UdpHotplugListener::CheckOfflineDevices() {
-  std::vector<DiscoveredDevice> offline_devices;
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    // Skip until the first probe completed so startup does not misfire detach
-    // for devices that simply have not been seen yet.
-    if (!first_probe_done_) {
-      return;
-    }
-
-    auto now = std::chrono::steady_clock::now();
-
-    for (auto& kv : devices_) {
-      if (!kv.second.online) continue;
-
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         now - kv.second.last_seen)
-                         .count();
-      if (elapsed > static_cast<int64_t>(offline_timeout_ms_)) {
-        // online -> offline transition: claim it under the lock so heartbeat
-        // and timeout paths never both fire on_detach for the same device.
-        kv.second.online = false;
-        offline_devices.push_back(kv.second.device);
-        LOG_INFO("UdpHotplugListener: Device offline (discovery timeout) - IP=%s, SN=%s, elapsed=%lldms, threshold=%ums\n",
-                 kv.second.device.network.ip_address.c_str(), kv.second.device.sn.c_str(),
-                 static_cast<long long>(elapsed), offline_timeout_ms_);
-      }
-    }
-  }
-
-  // Fire callbacks outside the lock to avoid deadlock/re-entrancy issues.
-  for (auto& dev : offline_devices) {
-    if (callbacks_.on_detach) {
-      callbacks_.on_detach(dev);
-    }
-  }
-}
-
-void UdpHotplugListener::RefreshDeviceAlive(const DiscoveredDevice& device) {
-  // Network devices are identified by IP within this listener; ignore signals
-  // that do not carry one (e.g. USB devices routed through the composite).
-  const std::string& ip = device.network.ip_address;
-  if (ip.empty()) {
-    return;
-  }
+void UdpHotplugListener::MarkDeviceOffline(const DiscoveredDevice& device) {
   std::lock_guard<std::mutex> lock(mutex_);
-  // Devices may be keyed by SN or by IP; match on the IP field of the stored
-  // descriptor to stay agnostic to the chosen key.
-  for (auto& kv : devices_) {
-    if (kv.second.device.network.ip_address == ip) {
-      kv.second.last_seen = std::chrono::steady_clock::now();
-      LOG_DEBUG("UdpHotplugListener: Refresh last_seen for IP=%s\n", ip.c_str());
-      return;
-    }
+  std::string key = device.sn.empty() ? device.network.ip_address : device.sn;
+  
+  auto it = devices_.find(key);
+  if (it != devices_.end()) {
+    it->second.online = false;
+    LOG_INFO("UdpHotplugListener: Device marked offline - IP=%s, SN=%s\n", 
+             device.network.ip_address.c_str(), device.sn.c_str());
   }
 }
 

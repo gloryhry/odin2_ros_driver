@@ -17,13 +17,7 @@ RUN source /opt/ros/noetic/setup.bash && catkin_make -j${BUILD_JOBS} -DCMAKE_BUI
     -DODIN_DRIVER_NATIVE=OFF -DCATKIN_ENABLE_TESTING=ON && catkin_make -j${BUILD_JOBS} tests
 RUN mkdir -p /fixtures && \
     ffmpeg -loglevel error -f lavfi -i color=c=red:s=16x16:r=10 -frames:v 1 -threads 1 /fixtures/mjpeg.jpg && \
-    ffmpeg -loglevel error -f lavfi -i color=c=red:s=16x16:r=10 -frames:v 1 -c:v libx264 -threads 1 -preset ultrafast -tune zerolatency -f h264 /fixtures/h264.bin && \
-    ffmpeg -loglevel error -f lavfi -i color=c=red:s=16x16:r=10 -frames:v 1 -c:v libx265 -threads 1 -tune zerolatency -x265-params pools=none:frame-threads=1:bframes=0:rc-lookahead=0 -f hevc /fixtures/h265.bin && \
-    ffmpeg -loglevel error -f lavfi -i color=c=red:s=256x256:r=10 -frames:v 1 -pix_fmt yuvj420p -threads 1 /fixtures/hw-mjpeg.jpg && \
-    ffmpeg -loglevel error -f lavfi -i color=c=red:s=256x256:r=10 -frames:v 1 -c:v libx264 -threads 1 -preset ultrafast -tune zerolatency -f h264 /fixtures/hw-h264.bin && \
-    ffmpeg -loglevel error -f lavfi -i color=c=red:s=256x256:r=10 -frames:v 1 -c:v libx265 -threads 1 -tune zerolatency -x265-params pools=none:frame-threads=1:bframes=0:rc-lookahead=0 -f hevc /fixtures/hw-h265.bin && \
-    ffmpeg -loglevel error -f lavfi -i testsrc2=s=16x16:r=25 -frames:v 8 -c:v libx264 -threads 1 -bf 0 -g 8 -preset ultrafast -tune zerolatency -x264-params aud=1:repeat-headers=1 -f h264 /fixtures/sequence.h264 && \
-    ffmpeg -loglevel error -f lavfi -i testsrc2=s=16x16:r=25 -frames:v 8 -c:v libx265 -threads 1 -tune zerolatency -x265-params pools=none:frame-threads=1:bframes=0:rc-lookahead=0:aud=1:repeat-headers=1:keyint=8 -f hevc /fixtures/sequence.h265
+    ffmpeg -loglevel error -f lavfi -i color=c=red:s=256x256:r=10 -frames:v 1 -pix_fmt yuvj420p -threads 1 /fixtures/hw-mjpeg.jpg
 FROM build AS test
 ENV ODIN_TEST_FIXTURES=/fixtures
 RUN source /opt/ros/noetic/setup.bash && catkin_make run_tests && catkin_test_results --all /ws/build/test_results
@@ -40,7 +34,7 @@ RUN source /opt/ros/noetic/setup.bash && catkin_make install && \
     tar --exclude=sdk_api --exclude=.git --exclude=build --exclude=devel --exclude=install \
       --exclude=output --exclude=__pycache__ -czf /ws/install/share/odin2_ros_driver/vendor/driver-source.tar.gz \
       -C /ws/src/odin2_ros_driver . && \
-    printf 'sdk=3.3.0_20260822\nsource=%s\narchitecture=%s\ncompiler=%s\n' \
+    printf 'sdk=2.0.3_20260518\nsource=%s\narchitecture=%s\ncompiler=%s\n' \
       "$SOURCE_REVISION" "$TARGETARCH" "$(c++ -dumpfullversion)" > /ws/install/share/odin2_ros_driver/build-info.txt
 ARG BASE_IMAGE=ros:noetic-ros-base
 FROM ${BASE_IMAGE} AS runtime-base
@@ -68,4 +62,5 @@ ENV ROS_MASTER_URI=http://127.0.0.1:11311
 ENTRYPOINT ["/odin2-entrypoint.sh"]
 CMD ["roslaunch", "odin2_ros_driver", "driver.launch"]
 LABEL org.opencontainers.image.title="Odin2 ROS1 driver" \
-      org.opencontainers.image.description="ROS Noetic; automatic hardware decode with CPU fallback; amd64/arm64; SDK 3.3.0"
+      org.opencontainers.image.description="ROS Noetic; automatic MJPEG hardware decode with CPU fallback; amd64/arm64; SDK 2.0.3_20260518" \
+      io.odin2.sdk.version="2.0.3_20260518"

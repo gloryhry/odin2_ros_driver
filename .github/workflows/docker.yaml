@@ -2,13 +2,13 @@ name: ROS1 test and multi-architecture GHCR release
 on:
   pull_request:
   push:
-    branches: [main, master]
+    branches: [main, master, odin2-v2.0.3_20260518]
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: odin2-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  group: odin2-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
@@ -53,7 +53,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            io.odin2.sdk.version=3.3.0_20260822
+            io.odin2.sdk.version=2.0.3_20260518
           provenance: mode=max
           sbom: true
       - name: Export tests
@@ -113,8 +113,10 @@ jobs:
           images: ${{ steps.image.outputs.name }}
           flavor: latest=false
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref_type == 'tag' }}
             type=semver,pattern={{version}}
+            type=raw,value=sdk-2.0.3_20260518,enable=${{ github.ref == 'refs/heads/odin2-v2.0.3_20260518' }}
+            type=sha,prefix=sha-,enable=${{ github.ref == 'refs/heads/odin2-v2.0.3_20260518' }}
       - name: Publish platform images and merge architectures
         working-directory: /tmp/digests
         env:
@@ -124,6 +126,7 @@ jobs:
           shopt -s nullglob
           mapfile -t tags < <(jq -r '.tags[]' <<< "$META")
           test "${#tags[@]}" -gt 0
+          primary_tag="${tags[0]#"$IMAGE:"}"
           sources=()
           archs=(amd64 arm64)
           for arch in "${archs[@]}"; do
@@ -140,9 +143,9 @@ jobs:
               platform_args+=(-t "$platform_image:${tag#"$IMAGE:"}")
             done
             docker buildx imagetools create "${platform_args[@]}" "${sources[$i]}"
-            docker buildx imagetools inspect "$platform_image:latest" >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools inspect "$platform_image:$primary_tag" >> "$GITHUB_STEP_SUMMARY"
           done
           args=()
           for tag in "${tags[@]}"; do args+=(-t "$tag"); done
           docker buildx imagetools create "${args[@]}" "${sources[@]}"
-          docker buildx imagetools inspect "$IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "${tags[0]}" >> "$GITHUB_STEP_SUMMARY"

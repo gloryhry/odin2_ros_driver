@@ -27,15 +27,14 @@ catkin_package(INCLUDE_DIRS include sdk_api/include LIBRARIES odin2_driver_core 
 
 # Vendor builds remain out of the source tree. EXCLUDE_FROM_ALL also prevents
 # vendor installation rules from installing duplicate, architecture-named libs.
-set(ODIN_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
-set(ODIN_SDK_LIB_OUTPUT_DIR "${CATKIN_DEVEL_PREFIX}/lib" CACHE PATH "" FORCE)
-set(ODIN_SDK_ENABLE_LTO ${ODIN_DRIVER_LTO} CACHE BOOL "" FORCE)
-add_subdirectory(sdk_api ${CMAKE_CURRENT_BINARY_DIR}/vendor EXCLUDE_FROM_ALL)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_subdirectory(sdk_api/sdk ${CMAKE_CURRENT_BINARY_DIR}/vendor EXCLUDE_FROM_ALL)
 include(cmake/OdinSdkStreamCompat.cmake)
 add_library(odin2_driver_core src/config.cpp src/conversion.cpp src/decoder.cpp
   src/decoder_ffmpeg.cpp src/decoder_jetson.cpp src/sdk.cpp src/driver.cpp)
 target_include_directories(odin2_driver_core PUBLIC include ${catkin_INCLUDE_DIRS}
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk_api/include>)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk_api/include>
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sdk_api/sdk)
 target_link_libraries(odin2_driver_core PUBLIC ${catkin_LIBRARIES} odin_sdk PkgConfig::FFMPEG ${CMAKE_DL_LIBS})
 if(ODIN_DRIVER_GSTREAMER)
   target_link_libraries(odin2_driver_core PRIVATE PkgConfig::GSTREAMER)
@@ -57,10 +56,13 @@ add_executable(odin2_node src/main.cpp)
 target_link_libraries(odin2_node PRIVATE odin2_driver_core)
 set_target_properties(odin2_node odin2_driver_core PROPERTIES INSTALL_RPATH "$ORIGIN/..;$ORIGIN")
 install(TARGETS odin2_node odin2_driver_core odin_sdk
+  ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
 install(DIRECTORY include/${PROJECT_NAME}/ DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
 install(DIRECTORY sdk_api/include/ DESTINATION ${CATKIN_GLOBAL_INCLUDE_DESTINATION})
+install(FILES sdk_api/sdk/hotplugListener/IHotplugListener/IHotplugListener.h
+  DESTINATION sdk/hotplugListener/IHotplugListener)
 install(DIRECTORY config launch rviz docs DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 catkin_install_python(PROGRAMS scripts/benchmark.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 if(CATKIN_ENABLE_TESTING)

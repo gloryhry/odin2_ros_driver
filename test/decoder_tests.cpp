@@ -65,9 +65,8 @@ decoding::Candidate candidate(const std::string& name, bool hardware,
             return std::make_unique<FakeBackend>(state);
           }};
 }
-sdk::OdinCameraPacket jpeg() {
-  sdk::OdinCameraPacket packet;
-  packet.format = sdk::OdinDataFormat::kImageMjpeg;
+sdk::OdinImagePacket jpeg() {
+  sdk::OdinImagePacket packet;
   packet.payload = {0xff, 0xd8, 0xff, 0xd9};
   return packet;
 }
@@ -172,74 +171,31 @@ TEST(HardwareDecoder, AsyncHardwareFailureRetriesFinalIndependentFrameWithoutNew
   EXPECT_EQ(h.decoder.info().backend, "second");
   EXPECT_EQ(h.cpu->opens, 0);
 }
-TEST(HardwareDecoder, VideoFailureWaitsForKeyframeAndPreservesParameters) {
-  Harness h;
-  sdk::OdinCameraPacket key;
-  key.format = sdk::OdinDataFormat::kImageH264;
-  key.payload = {0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80};
-  ASSERT_EQ(h.decoder.decode(key, {}).size(), 1);
-  sdk::OdinCameraPacket inter = key;
-  inter.payload = {0, 0, 1, 0x41, 0x80};
-  h.first->runtime_failure = true;
-  EXPECT_THROW(h.decoder.decode(inter, {}), decoding::Error);
-  EXPECT_TRUE(h.decoder.decode(inter, {}).empty());
-  key.payload = {0, 0, 1, 0x65, 0x80};
-  ASSERT_EQ(h.decoder.decode(key, {}).size(), 1);
-  EXPECT_EQ(h.decoder.info().backend, "second");
-  EXPECT_NE(std::find(h.second->bytes.begin(), h.second->bytes.end(), 0x67), h.second->bytes.end());
-  EXPECT_NE(std::find(h.second->bytes.begin(), h.second->bytes.end(), 0x68), h.second->bytes.end());
-}
-TEST(HardwareDecoder, ReconnectAndFormatChangeClearHardwareCooldown) {
+TEST(HardwareDecoder, ReconnectClearsHardwareCooldown) {
   Harness h;
   h.first->open_failure = h.second->open_failure = true;
   h.decoder.decode(jpeg(), {});
   h.first->open_failure = false;
   h.decoder.reset();
-  h.decoder.decode(jpeg(), {});
+  ASSERT_EQ(h.decoder.decode(jpeg(), {}).size(), 1);
   EXPECT_EQ(h.decoder.info().backend, "first");
   EXPECT_EQ(h.first->opens, 2);
-  auto packet = jpeg();
-  packet.format = sdk::OdinDataFormat::kImageH264;
-  packet.payload = {0, 0, 1, 0x65, 0x80};
-  h.decoder.decode(packet, {});
-  EXPECT_EQ(h.first->opens, 3);
 }
-TEST(HardwareDecoder, Nv12NeverDiscoversCodecBackends) {
+TEST(HardwareDecoder, JpegResolutionChangeImmediatelyReprobesHardware) {
   Harness h;
-  sdk::OdinCameraPacket packet;
-  packet.format = sdk::OdinDataFormat::kImageNv12;
-  packet.width = packet.height = 2;
-  packet.payload.resize(6, 128);
-  ASSERT_EQ(h.decoder.decode(packet, {}).size(), 1);
-  EXPECT_EQ(h.first->opens + h.second->opens + h.cpu->opens, 0);
-  EXPECT_EQ(h.decoder.info().backend, "raw/nv12-conversion");
-}
-TEST(HardwareDecoder, ResolutionAndParameterChangesImmediatelyReprobeHardware) {
-  Harness h;
+  auto sized = [](uint16_t size) {
+    auto p = jpeg();
+    p.payload = {0xff,0xd8,0xff,0xc0,0,11,8,
+                 uint8_t(size >> 8),uint8_t(size),uint8_t(size >> 8),uint8_t(size),
+                 1,1,0x11,0,0xff,0xd9};
+    return p;
+  };
   h.first->open_failure = h.second->open_failure = true;
-  auto packet = jpeg();
-  packet.width = packet.height = 16;
-  h.decoder.decode(packet, {});
+  h.decoder.decode(sized(16), {});
   h.first->open_failure = false;
-  packet.width = packet.height = 256;
-  ASSERT_EQ(h.decoder.decode(packet, {}).size(), 1);
+  ASSERT_EQ(h.decoder.decode(sized(256), {}).size(), 1);
   EXPECT_EQ(h.decoder.info().backend, "first");
   EXPECT_EQ(h.first->opens, 2);
-
-  packet.format = sdk::OdinDataFormat::kImageH264;
-  packet.payload = {0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80};
-  h.first->open_failure = true;
-  h.decoder.decode(packet, {});
-  EXPECT_EQ(h.decoder.info().backend, "cpu");
-  h.first->open_failure = false;
-  packet.payload = {0, 0, 1, 0x67, 0x81};
-  EXPECT_TRUE(h.decoder.decode(packet, {}).empty());
-  packet.payload = {0, 0, 1, 0x41, 0x80};
-  EXPECT_TRUE(h.decoder.decode(packet, {}).empty());
-  packet.payload = {0, 0, 1, 0x65, 0x80};
-  ASSERT_EQ(h.decoder.decode(packet, {}).size(), 1);
-  EXPECT_EQ(h.decoder.info().backend, "first");
-  EXPECT_NE(std::find(h.first->bytes.begin(), h.first->bytes.end(), 0x81), h.first->bytes.end());
 }
 TEST(HardwareDecoder, StalledAsyncHardwareFallsBackAndKeepsQueuesBounded) {
   Harness h;
@@ -320,118 +276,15 @@ TEST(HardwareDecoder, ActualOutputRefreshesTimeoutWhileOtherFramesRemainPending)
   EXPECT_EQ(h.decoder.poll().size(), 1);
   EXPECT_EQ(h.decoder.info().backend, "second");
 }
-class IndependentVideoTail : public ::testing::TestWithParam<sdk::OdinDataFormat> {};
-TEST_P(IndependentVideoTail, SingleKeyframeRecoversWithoutAnotherInput) {
-  Harness h;
-  h.first->delayed = true;
-  sdk::OdinCameraPacket key;
-  key.format = GetParam();
-  if (key.format == sdk::OdinDataFormat::kImageH264)
-    key.payload = {0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80};
-  else
-    key.payload = {0, 0, 1, 0x40, 0x80, 0, 0, 1, 0x42, 0x80,
-                   0, 0, 1, 0x44, 0x80, 0, 0, 1, 0x26, 0x80};
-  DecodeContext context;
-  context.header.stamp = ros::Time(77, 88);
-  context.generation = 11;
-  context.decode_generation = 19;
-  ASSERT_TRUE(h.decoder.submit(key, context).empty());
-  h.now += std::chrono::seconds(5);
-  const auto frames = h.decoder.poll();
-  ASSERT_EQ(frames.size(), 1);
-  EXPECT_EQ(frames[0].image.header.stamp, context.header.stamp);
-  EXPECT_EQ(frames[0].context.generation, context.generation);
-  EXPECT_EQ(frames[0].context.decode_generation, context.decode_generation);
-  EXPECT_EQ(h.decoder.info().backend, "second");
-  EXPECT_TRUE(std::search(h.second->bytes.begin(), h.second->bytes.end(), key.payload.begin(),
-                          key.payload.end()) != h.second->bytes.end());
-  EXPECT_EQ(h.cpu->opens, 0);
-  EXPECT_FALSE(h.decoder.pending());
-}
-TEST_P(IndependentVideoTail, DependentReorderTailDoesNotTriggerPrematureRecovery) {
-  for (int pending = 1; pending <= 7; ++pending) {
-    SCOPED_TRACE(pending);
-    Harness h;
-    h.first->delayed = h.first->ready = true;
-    sdk::OdinCameraPacket packet;
-    packet.format = GetParam();
-    packet.payload = {
-        0, 0, 1, static_cast<uint8_t>(GetParam() == sdk::OdinDataFormat::kImageH264 ? 0x65 : 0x26),
-        0x80};
-    ASSERT_EQ(h.decoder.submit(packet, {}).size(), 1);
-    h.first->ready = false;
-    packet.payload[3] = GetParam() == sdk::OdinDataFormat::kImageH264 ? 0x41 : 0x02;
-    for (int i = 0; i < pending; ++i) {
-      DecodeContext context;
-      context.header.stamp = ros::Time(30 + i, 0);
-      ASSERT_TRUE(h.decoder.submit(packet, context).empty());
-    }
-    h.now += std::chrono::seconds(60);
-    EXPECT_TRUE(h.decoder.poll().empty());
-    EXPECT_TRUE(h.decoder.pending());
-    EXPECT_TRUE(h.decoder.info().failures.empty());
-    EXPECT_EQ(h.second->opens + h.cpu->opens, 0);
-    h.first->ready = true;
-    const auto frames = h.decoder.poll();
-    ASSERT_EQ(frames.size(), pending);
-    for (int i = 0; i < pending; ++i)
-      EXPECT_EQ(frames[i].image.header.stamp, ros::Time(30 + i, 0));
-    EXPECT_FALSE(h.decoder.pending());
-  }
-}
-TEST_P(IndependentVideoTail, KeyframeWithDependentTailWaitsForNormalReordering) {
-  Harness h;
-  h.first->delayed = true;
-  sdk::OdinCameraPacket packet;
-  packet.format = GetParam();
-  packet.payload = {
-      0, 0, 1, static_cast<uint8_t>(GetParam() == sdk::OdinDataFormat::kImageH264 ? 0x65 : 0x26),
-      0x80};
-  ASSERT_TRUE(h.decoder.submit(packet, {}).empty());
-  packet.payload[3] = GetParam() == sdk::OdinDataFormat::kImageH264 ? 0x41 : 0x02;
-  ASSERT_TRUE(h.decoder.submit(packet, {}).empty());
-  h.now += std::chrono::seconds(60);
-  EXPECT_TRUE(h.decoder.poll().empty());
-  EXPECT_TRUE(h.decoder.pending());
-  EXPECT_TRUE(h.decoder.info().failures.empty());
-  h.first->ready = true;
-  EXPECT_EQ(h.decoder.poll().size(), 2);
-}
-TEST_P(IndependentVideoTail, DependentFramesCannotGrowBeyondSixtyFourPending) {
-  Harness h;
-  h.first->delayed = true;
-  sdk::OdinCameraPacket packet;
-  packet.format = GetParam();
-  packet.payload = {
-      0, 0, 1, static_cast<uint8_t>(GetParam() == sdk::OdinDataFormat::kImageH264 ? 0x65 : 0x26),
-      0x80};
-  ASSERT_TRUE(h.decoder.submit(packet, {}).empty());
-  packet.payload[3] = GetParam() == sdk::OdinDataFormat::kImageH264 ? 0x41 : 0x02;
-  for (int i = 1; i < 64; ++i)
-    ASSERT_TRUE(h.decoder.submit(packet, {}).empty());
-  EXPECT_EQ(h.first->sends, 64);
-  EXPECT_THROW(h.decoder.submit(packet, {}), decoding::Error);
-  EXPECT_EQ(h.first->sends, 64);
-  EXPECT_FALSE(h.decoder.pending());
-  EXPECT_EQ(h.second->opens + h.cpu->opens, 0);
-  ASSERT_FALSE(h.decoder.info().failures.empty());
-  EXPECT_NE(h.decoder.info().failures.back().find("64 pending"), std::string::npos);
-}
-INSTANTIATE_TEST_SUITE_P(VideoFormats, IndependentVideoTail,
-                         ::testing::Values(sdk::OdinDataFormat::kImageH264,
-                                           sdk::OdinDataFormat::kImageH265));
 TEST(HardwareDecoder, RealHardwareWhenExplicitlyRequested) {
   if (!std::getenv("ODIN_TEST_REQUIRE_HARDWARE"))
     GTEST_SKIP();
   const char* root = std::getenv("ODIN_TEST_FIXTURES");
   ASSERT_NE(root, nullptr);
   for (const auto& entry : std::vector<std::pair<sdk::OdinDataFormat, std::string>>{
-           {sdk::OdinDataFormat::kImageMjpeg, "hw-mjpeg.jpg"},
-           {sdk::OdinDataFormat::kImageH264, "hw-h264.bin"},
-           {sdk::OdinDataFormat::kImageH265, "hw-h265.bin"}}) {
+           {sdk::OdinDataFormat::kImageMjpeg, "hw-mjpeg.jpg"}}) {
     std::ifstream file(std::string(root) + "/" + entry.second, std::ios::binary);
-    sdk::OdinCameraPacket packet;
-    packet.format = entry.first;
+    sdk::OdinImagePacket packet;
     packet.payload = {std::istreambuf_iterator<char>(file), {}};
     Decoder decoder, right_decoder;
     DecodeContext left, right;

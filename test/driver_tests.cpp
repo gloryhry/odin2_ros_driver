@@ -16,6 +16,12 @@ T read(const std::vector<uint8_t>& bytes, size_t offset) {
   std::memcpy(&v, bytes.data() + offset, sizeof(T));
   return v;
 }
+template <class T>
+std::vector<uint8_t> bytesOf(const std::vector<T>& records) {
+  std::vector<uint8_t> result(records.size() * sizeof(T));
+  if (!result.empty()) std::memcpy(result.data(), records.data(), result.size());
+  return result;
+}
 TEST(Conversion, RawUnitsFieldsAndInvalidPoints) {
   sdk::OdinPointCloudPacket p;
   sdk::OdinRawPoint<float> good;
@@ -24,7 +30,7 @@ TEST(Conversion, RawUnitsFieldsAndInvalidPoints) {
   good.z = 500;
   good.intensity = 42;
   good.confidence = 200;
-  p.points = {good, {}};
+  p.payload = bytesOf<sdk::OdinRawPoint<float>>({good, {}});
   auto out = rawCloud(p, {});
   EXPECT_FLOAT_EQ(read<float>(out.data, 0), 1);
   EXPECT_FLOAT_EQ(read<float>(out.data, 4), -2);
@@ -43,9 +49,10 @@ TEST(Conversion, RawOfficialLayoutAndRollingScanTime) {
   good.z = 500;
   good.intensity = 42;
   good.confidence = 200;
-  p.points.assign(49152, good);
-  p.points[1535] = {};  // Invalid points retain their original rolling-scan index.
-  p.points[6143].z = std::numeric_limits<float>::infinity();
+  std::vector<sdk::OdinRawPoint<float>> points(49152, good);
+  points[1535] = {};  // Invalid points retain their original rolling-scan index.
+  points[6143].z = std::numeric_limits<float>::infinity();
+  p.payload = bytesOf(points);
   std_msgs::Header h;
   h.stamp = ros::Time(123, 456);
   h.frame_id = "odin2/lidar";
@@ -64,9 +71,9 @@ TEST(Conversion, RawOfficialLayoutAndRollingScanTime) {
     EXPECT_EQ(out.fields[i].count, 1);
   }
   ASSERT_EQ(out.point_step, 18);
-  EXPECT_EQ(out.width, p.points.size());
+  EXPECT_EQ(out.width, points.size());
   EXPECT_EQ(out.height, 1);
-  EXPECT_EQ(out.row_step, p.points.size() * 18);
+  EXPECT_EQ(out.row_step, points.size() * 18);
   EXPECT_EQ(out.data.size(), out.row_step);
   EXPECT_FALSE(out.is_bigendian);
   EXPECT_FALSE(out.is_dense);
@@ -91,7 +98,7 @@ TEST(Conversion, SlamNegativeWorldCoordinatesAndColor) {
   pt.g = 20;
   pt.b = 30;
   pt.a = 255;
-  p.points = {pt};
+  p.payload = bytesOf<sdk::OdinSlamPoint<float>>({pt});
   auto out = slamCloud(p, {});
   EXPECT_FLOAT_EQ(read<float>(out.data, 0), -1);
   EXPECT_EQ(read<uint32_t>(out.data, 12), 0xff0a141e);
@@ -105,11 +112,11 @@ TEST(Conversion, ImuAndOdomPreserveSdkMeaning) {
   EXPECT_FLOAT_EQ(imu.linear_acceleration.z, 9.81);
   sdk::OdinOdomPacket p;
   sdk::OdinOdomData od;
-  od.orient[3] = 2;
+  od.orient[3] = 2000000;
   for (int i = 0; i < 18; ++i)
-    od.cov[i] = i;
-  p.data = {od};
-  auto raw = odomPacket(p, {}, 1);
+    od.cov[i] = int64_t(i) * 1000000;
+  p.payload = bytesOf<sdk::OdinOdomData>({od});
+  auto raw = odomPacket(p, {}, sdk::OdomSourceType::kOdom2ImuHigh);
   EXPECT_EQ(raw.samples[0].sdk_covariance[17], 17);
   auto standard = odomMessage(od, {}, defaults());
   EXPECT_DOUBLE_EQ(standard.pose.pose.orientation.w, 1);
@@ -153,14 +160,14 @@ TEST(Queue, BothBoundsAndOversizedPacket) {
   q.clear();
   EXPECT_EQ(q.size(), 0);
 }
-TEST(Config, CapabilityMaskAndUnsupportedAcquisitionParameters) {
+TEST(Config, ExactMjpegCapabilityAndUnsupportedAcquisitionParameters) {
   auto cfg = defaults();
   auto s = cfg.streams.at(Channel::kImage0);
   s.enabled = true;
-  s.mode = {16, 16, 10, sdk::OdinDataFormat::kImageH265};
+  s.mode = {16, 16, 10, sdk::OdinDataFormat::kImageMjpeg};
   sdk::OdinSensorCapability cap;
   cap.channel = Channel::kImage0;
-  cap.modes.push_back({16, 16, 10, static_cast<sdk::OdinDataFormat>(15)});
+  cap.modes.push_back({16, 16, 10, sdk::OdinDataFormat::kImageMjpeg});
   EXPECT_NO_THROW(validateStream(Channel::kImage0, s, {cap}));
   s.mode.width = 32;
   EXPECT_THROW(validateStream(Channel::kImage0, s, {cap}), std::invalid_argument);
@@ -168,65 +175,6 @@ TEST(Config, CapabilityMaskAndUnsupportedAcquisitionParameters) {
   s.mode.fps = 100;
   EXPECT_THROW(validateStream(Channel::kImu, s, {}), std::invalid_argument);
 }
-TEST(Decoder, Nv12AndMalformedPayload) {
-  Decoder decoder;
-  sdk::OdinCameraPacket p;
-  p.format = sdk::OdinDataFormat::kImageNv12;
-  p.width = p.height = 16;
-  p.payload.resize(384, 128);
-  auto images = decoder.decode(p, {});
-  ASSERT_EQ(images.size(), 1);
-  EXPECT_EQ(images[0].encoding, "bgr8");
-  EXPECT_EQ(images[0].data.size(), 768);
-  p.payload.pop_back();
-  EXPECT_THROW(decoder.decode(p, {}), std::runtime_error);
-}
-TEST(Decoder, AllEncodedFixtures) {
-  const char* root = std::getenv("ODIN_TEST_FIXTURES");
-  ASSERT_NE(root, nullptr);
-  for (auto pair : std::vector<std::pair<sdk::OdinDataFormat, std::string>>{
-           {sdk::OdinDataFormat::kImageMjpeg, "mjpeg.jpg"},
-           {sdk::OdinDataFormat::kImageH264, "h264.bin"},
-           {sdk::OdinDataFormat::kImageH265, "h265.bin"}}) {
-    std::ifstream file(std::string(root) + "/" + pair.second, std::ios::binary);
-    sdk::OdinCameraPacket p;
-    p.format = pair.first;
-    p.payload = {std::istreambuf_iterator<char>(file), {}};
-    p.timestamp = 123;
-    Decoder d;
-    std_msgs::Header h;
-    h.stamp = ros::Time(5, 0);
-    auto images = d.decode(p, h);
-    ASSERT_EQ(images.size(), 1) << pair.second;
-    EXPECT_EQ(images[0].width, 16);
-    EXPECT_EQ(images[0].header.stamp, h.stamp);
-  }
-}
-TEST(SdkProtocol, ReconstructedImuTimestamps) {
-  sdk::OdinFrameAssembler assembler(1, sdk::OdinTransportMode::kUdp);
-  std::vector<uint64_t> times;
-  assembler.SetImuCallback([&](const sdk::OdinImuPacket& p) {
-    times.push_back(p.timestamp);
-    EXPECT_EQ(p.samples.size(), 1);
-  });
-  sdk::OdinDataFrameHeader header;
-  header.sof = 0xad;
-  header.version = 2;
-  header.data_type = 0x20;
-  header.flags = 1;
-  header.timestamp = 1000000;
-  header.interval_ns = 5000;
-  header.payload_len = 48;
-  header.element_count = 2;
-  header.chunk_count = 1;
-  std::vector<uint8_t> bytes(32 + 48);
-  std::memcpy(bytes.data(), &header, 32);
-  assembler.ProcessImuData(bytes.data(), bytes.size());
-  ASSERT_EQ(times.size(), 2);
-  EXPECT_EQ(times[0], 1000000);
-  EXPECT_EQ(times[1], 1005000);
-}
-
 TEST(Conversion, EmptyAndNonfinite) {
   EXPECT_EQ(rawCloud({}, {}).width, 0);
   EXPECT_TRUE(slamCloud({}, {}).data.empty());
@@ -249,166 +197,192 @@ TEST(Time, ExtremeValuesAndRosJump) {
   TimeMapper negative("offset", INT64_MIN);
   EXPECT_FALSE(negative.map(Channel::kImu, 0, ros::Time(1, 0), reset));
 }
+
+TEST(Conversion, PayloadCountsAndFixedPointOdometry) {
+  sdk::OdinOdomData d{};
+  d.type = 1;
+  d.pos[0] = 1234567;
+  d.orient[3] = 1000000;
+  d.linear_velocity[1] = -250000;
+  d.angular_velocity[2] = 125000;
+  d.cov[17] = 17500000;
+  sdk::OdinOdomPacket p;
+  p.timestamp = 1234567;
+  p.payload = bytesOf<sdk::OdinOdomData>({d, d});
+  EXPECT_EQ(odomSamples(p).size(), 2u);  // data_count=0 is normal on this firmware.
+  auto out = odomMessage(odomSamples(p).front(), {}, defaults());
+  EXPECT_NEAR(out.pose.pose.position.x, 1.234567, 1e-12);
+  EXPECT_DOUBLE_EQ(out.twist.twist.linear.y, -.25);
+  EXPECT_DOUBLE_EQ(out.twist.twist.angular.z, .125);
+  p.data_count = 1;
+  EXPECT_EQ(odomSamples(p).size(), 1u);
+  const auto raw = odomPacket(p, {}, sdk::OdomSourceType::kOdom2ImuHigh);
+  EXPECT_EQ(raw.device_timestamp_ns, 1234567000ULL);
+  EXPECT_FLOAT_EQ(raw.samples[0].sdk_covariance[17], 17.5);
+  auto transform = odomToTransform(d, {}, defaults(), "odom", "imu");
+  EXPECT_EQ(transform.header.frame_id, "odin2/odom");
+  EXPECT_EQ(transform.child_frame_id, "odin2/imu");
+  EXPECT_NEAR(transform.transform.translation.x, 1.234567, 1e-12);
+  EXPECT_DOUBLE_EQ(transform.transform.rotation.w, 1);
+  EXPECT_THROW(odomToTransform(d, {}, defaults(), "imu", "imu"), std::runtime_error);
+  sdk::OdinPointCloudPacket cloud;
+  cloud.point_count = 65535;
+  cloud.payload = bytesOf<sdk::OdinRawPoint<float>>({{1000, 0, 0, 42, 200}});
+  EXPECT_EQ(rawCloud(cloud, {}).width, 1u);
+  cloud.payload.resize(1);
+  EXPECT_TRUE(rawCloud(cloud, {}).data.empty());
+  sdk::OdinImuPacket imu;
+  EXPECT_THROW(imuSample(imu), std::runtime_error);
+  sdk::OdinImuSample sample;
+  sample.acc_z = 9.81;
+  imu.payload = bytesOf<sdk::OdinImuSample>({sample});
+  EXPECT_FLOAT_EQ(imuSample(imu).acc_z, 9.81);
+}
+TEST(Time, MicrosecondsNanosecondsOverflowAndSubstreams) {
+  sdk::OdinImagePacket p;
+  p.timestamp = 123;
+  EXPECT_EQ(packetTimestampNs(p), 123000u);
+  p.timestamp = UINT64_MAX;
+  EXPECT_EQ(packetTimestampNs(p), UINT64_MAX);
+  TimeMapper mapper;
+  bool reset = false;
+  ASSERT_TRUE(mapper.map(Channel::kOdom, 0, 2000000000ULL, ros::Time(100, 0), reset));
+  ASSERT_TRUE(mapper.map(Channel::kOdom, 1, 1000000000ULL, ros::Time(100, 100), reset));
+  EXPECT_FALSE(reset);
+  EXPECT_FALSE(mapper.map(Channel::kOdom, 0, 1900000000ULL, ros::Time(100, 200), reset));
+  EXPECT_FALSE(reset);
+  EXPECT_FALSE(mapper.map(Channel::kImage0, packetTimestampNs(p), ros::Time(100, 300), reset));
+}
 std::vector<uint8_t> fixture(const std::string& name) {
   const char* root = std::getenv("ODIN_TEST_FIXTURES");
-  if (!root)
-    throw std::runtime_error("ODIN_TEST_FIXTURES is required");
+  if (!root) throw std::runtime_error("ODIN_TEST_FIXTURES is required");
   std::ifstream file(std::string(root) + "/" + name, std::ios::binary);
   return {std::istreambuf_iterator<char>(file), {}};
 }
-TEST(Decoder, SeparateParametersAndRecoveryAndStereoIsolation) {
-  for (auto codec : {sdk::OdinDataFormat::kImageH264, sdk::OdinDataFormat::kImageH265}) {
-    auto bytes = fixture(codec == sdk::OdinDataFormat::kImageH264 ? "h264.bin" : "h265.bin");
-    std::vector<size_t> positions;
-    for (size_t i = 0; i + 3 < bytes.size(); ++i) {
-      if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1) {
-        positions.push_back(i > 0 && bytes[i - 1] == 0 ? i - 1 : i);
-        i += 2;
-      }
-    }
-    sdk::OdinCameraPacket parameters, picture;
-    parameters.format = picture.format = codec;
-    for (size_t i = 0; i < positions.size(); ++i) {
-      auto start = positions[i], end = i + 1 < positions.size() ? positions[i + 1] : bytes.size();
-      auto nal = start + (bytes[start + 2] == 1 ? 3 : 4);
-      unsigned type =
-          codec == sdk::OdinDataFormat::kImageH264 ? bytes[nal] & 31 : (bytes[nal] >> 1) & 63;
-      bool param = codec == sdk::OdinDataFormat::kImageH264 ? type == 7 || type == 8
-                                                            : type >= 32 && type <= 34;
-      auto& target = param ? parameters.payload : picture.payload;
-      target.insert(target.end(), bytes.begin() + start, bytes.begin() + end);
-    }
-    ASSERT_FALSE(parameters.payload.empty());
-    ASSERT_TRUE(cameraKeyframe(picture));
-    Decoder left, right;
-    EXPECT_TRUE(left.decode(parameters, {}).empty());
-    EXPECT_TRUE(right.decode(parameters, {}).empty());
-    ASSERT_EQ(left.decode(picture, {}).size(), 1);
-    left.reset(true);  // Queue/sequence loss must preserve parameter sets.
-    sdk::OdinCameraPacket inter;
-    inter.format = codec;
-    inter.payload = codec == sdk::OdinDataFormat::kImageH264
-                        ? std::vector<uint8_t>{0, 0, 1, 0x41, 0x80}
-                        : std::vector<uint8_t>{0, 0, 1, 0x02, 1, 0x80};
-    EXPECT_TRUE(left.decode(inter, {}).empty());
-    ASSERT_EQ(left.decode(picture, {}).size(), 1);
-    ASSERT_EQ(right.decode(picture, {}).size(), 1);
-    sdk::OdinCameraPacket broken;
-    broken.format = sdk::OdinDataFormat::kImageMjpeg;
-    broken.payload = {1, 2, 3, 4};
-    EXPECT_THROW(left.decode(broken, {}), std::runtime_error);
-    ASSERT_EQ(right.decode(picture, {}).size(), 1);
-  }
+TEST(Decoder, MjpegFixtureAndStereoIsolation) {
+  sdk::OdinImagePacket p;
+  p.payload = fixture("mjpeg.jpg");
+  p.timestamp = 123;
+  Decoder left, right;
+  std_msgs::Header h;
+  h.stamp = ros::Time(5, 0);
+  auto images = left.decode(p, h);
+  ASSERT_EQ(images.size(), 1u);
+  EXPECT_EQ(images[0].width, 16u);
+  EXPECT_EQ(images[0].encoding, "bgr8");
+  EXPECT_EQ(images[0].header.stamp, h.stamp);
+  auto broken = p;
+  broken.payload = {1,2,3,4};
+  EXPECT_THROW(left.decode(broken, h), std::runtime_error);
+  EXPECT_EQ(right.decode(p, h).size(), 1u);
 }
-std::vector<uint8_t> wire(uint8_t type, const std::vector<uint8_t>& payload, uint16_t index = 0,
-                          uint16_t chunks = 1, uint16_t elements = 1) {
+std::vector<uint8_t> wire(uint8_t type, const std::vector<uint8_t>& payload,
+                          uint16_t count = 1, uint32_t frame = 7, uint16_t udp = 1) {
   sdk::OdinDataFrameHeader h;
-  h.sof = 0xad;
-  h.version = 2;
+  h.version = 1;
+  h.length = sizeof(h) + payload.size();
+  h.dot_or_sample_count = count;
+  h.udp_count = udp;
+  h.frame_count = frame;
   h.data_type = type;
-  h.frame_seq = 7;
   h.timestamp = 12345;
-  h.chunk_count = chunks;
-  h.chunk_index = index;
-  h.flags = index + 1 == chunks ? 1 : 0;
-  h.element_count = elements;
-  h.payload_len = payload.size();
-  std::vector<uint8_t> bytes(32 + payload.size());
-  std::memcpy(bytes.data(), &h, 32);
-  std::copy(payload.begin(), payload.end(), bytes.begin() + 32);
+  std::vector<uint8_t> bytes(sizeof(h) + payload.size());
+  std::memcpy(bytes.data(), &h, sizeof(h));
+  std::copy(payload.begin(), payload.end(), bytes.begin() + sizeof(h));
   return bytes;
 }
-TEST(SdkProtocol, OriginalPointConversionAndOffset) {
-  sdk::OdinFrameAssembler assembler(1, sdk::OdinTransportMode::kUdp);
+TEST(SdkProtocol, RawPointConversionAndFrameBoundary) {
+  sdk::OdinFrameAssembler assembler(1, false);
   sdk::OdinRawPoint<uint16_t> point;
-  point.x = 1000;
-  point.y = 28000;
-  point.z = 30500;
-  point.intensity = 42;
-  point.confidence = 200;
-  std::vector<uint8_t> payload(sizeof(point));
-  std::memcpy(payload.data(), &point, sizeof(point));
+  point.x = 1000; point.y = 28000; point.z = 30500;
+  point.intensity = 42; point.confidence = 200;
   bool called = false;
-  assembler.SetPointCloudCallback([&](const sdk::OdinPointCloudPacket& packet) {
+  assembler.SetPointCloudCallback([&](const sdk::OdinPointCloudPacket& p) {
     called = true;
-    EXPECT_FLOAT_EQ(packet.points[0].y, -2000);
-    auto out = rawCloud(packet, {});
+    EXPECT_EQ(p.point_count, 1);
+    auto out = rawCloud(p, {});
+    ASSERT_EQ(out.width, 1u);
     EXPECT_FLOAT_EQ(read<float>(out.data, 0), 1);
     EXPECT_FLOAT_EQ(read<float>(out.data, 4), -2);
     EXPECT_FLOAT_EQ(read<float>(out.data, 8), .5);
   });
-  auto bytes = wire(0, payload);
-  assembler.ProcessRawPointData(bytes.data(), bytes.size());
+  auto first = wire(0, bytesOf<sdk::OdinRawPoint<uint16_t>>({point}));
+  assembler.ProcessRawPointData(first.data(), first.size());
+  EXPECT_FALSE(called);
+  auto next = wire(0, bytesOf<sdk::OdinRawPoint<uint16_t>>({point}), 1, 8);
+  assembler.ProcessRawPointData(next.data(), next.size());
   EXPECT_TRUE(called);
 }
-TEST(SdkProtocol, OriginalImageAssemblyWithTcpFragmentation) {
-  for (auto codec : {sdk::OdinDataFormat::kImageMjpeg, sdk::OdinDataFormat::kImageNv12,
-                     sdk::OdinDataFormat::kImageH264, sdk::OdinDataFormat::kImageH265}) {
-    auto bytes = codec == sdk::OdinDataFormat::kImageNv12
-                     ? std::vector<uint8_t>(384, 128)
-                     : fixture(codec == sdk::OdinDataFormat::kImageMjpeg  ? "mjpeg.jpg"
-                               : codec == sdk::OdinDataFormat::kImageH264 ? "h264.bin"
-                                                                          : "h265.bin");
-    sdk::OdinFrameAssembler assembler(1, sdk::OdinTransportMode::kTcp);
-    assembler.SetImageFormat(codec);
-    bool called = false;
-    auto callback = [&](const sdk::OdinCameraPacket& p) {
-      called = true;
-      EXPECT_EQ(p.payload, bytes);
-      EXPECT_EQ(p.format, codec);
-      EXPECT_EQ(p.timestamp, 12345);
-      EXPECT_EQ(p.frame_count, 7);
-    };
-    assembler.SetImageCallback(callback);
-    assembler.SetH264Callback(callback);
-    auto header = wire(0x10, bytes, 0, 1, bytes.size());
-    auto send = [&](const uint8_t* data, size_t size) {
-      if (codec == sdk::OdinDataFormat::kImageH264)
-        assembler.ProcessH264Data(data, size);
-      else
-        assembler.ProcessImageData(data, size);
-    };
-    send(header.data(), 11);
-    EXPECT_FALSE(called);
-    send(header.data() + 11, header.size() - 11);
-    EXPECT_TRUE(called);
+TEST(SdkProtocol, CurrentAndLegacyImuSamples) {
+  for (bool legacy : {false, true}) {
+    sdk::OdinFrameAssembler assembler(1, false);
+    sdk::OdinImuSample a, b;
+    a.timestamp = 1000; a.sequence = 10; a.acc_z = 9.81;
+    b.timestamp = 2000; b.sequence = 11; b.acc_z = 9.82;
+    std::vector<uint8_t> payload;
+    if (legacy) {
+      payload.resize(48);
+      std::memcpy(payload.data(), &a, 24);
+      std::memcpy(payload.data() + 24, &b, 24);
+    } else payload = bytesOf<sdk::OdinImuSample>({a,b});
+    std::vector<uint64_t> times;
+    assembler.SetImuCallback([&](const sdk::OdinImuPacket& p) {
+      EXPECT_EQ(p.sample_count, 1);
+      EXPECT_EQ(p.payload.size(), 40u);
+      times.push_back(p.timestamp);
+      EXPECT_GT(imuSample(p).acc_z, 9.8);
+    });
+    auto bytes = wire(32, payload, 2);
+    assembler.ProcessImuData(bytes.data(), bytes.size());
+    ASSERT_EQ(times.size(), 2u);
+    EXPECT_EQ(times[0], legacy ? 12345u : 1000u);
+    EXPECT_EQ(times[1], legacy ? 12345u : 2000u);
   }
 }
-TEST(LiveSdk, UnreachableDeviceFailsWithoutCrashing) {
+TEST(SdkProtocol, OriginalJpegAssemblyWithTcpFragmentation) {
+  const auto jpeg = fixture("mjpeg.jpg");
+  ASSERT_GT(jpeg.size(), 4u);
+  std::vector<uint8_t> payload(jpeg.begin(), jpeg.end() - 2);
+  const uint32_t length = jpeg.size();
+  for (int shift : {24,16,8,0}) payload.push_back(uint8_t(length >> shift));
+  payload.insert(payload.end(), {0xff,0xd9});
+  sdk::OdinFrameAssembler assembler(1, true);
+  unsigned called = 0;
+  assembler.SetImageCallback([&](const sdk::OdinImagePacket& p) {
+    ++called;
+    EXPECT_EQ(p.payload, jpeg);
+    EXPECT_EQ(p.timestamp, 12345u);
+    EXPECT_EQ(p.frame_count, 7u);
+  });
+  auto bytes = wire(16, payload);
+  assembler.ProcessImageData(bytes.data(), 11);
+  EXPECT_EQ(called, 0u);
+  assembler.ProcessImageData(bytes.data() + 11, bytes.size() - 11);
+  EXPECT_EQ(called, 1u);
+}
+TEST(LiveSdk, UnreachableDeviceAndStreamErrors) {
   auto api = makeLiveSdk();
   sdk::DiscoveredDevice d;
-  d.model = "ODIN2";
-  d.host_ip = "127.0.0.1";
-  d.network.ip_address = "127.0.0.2";
-  EXPECT_EQ(api->connect(d), 0);
+  d.model = "ODIN2"; d.host_ip = "127.0.0.1"; d.network.ip_address = "127.0.0.2";
+  EXPECT_EQ(api->connect(d), 0u);
   Command command;
   EXPECT_EQ(api->execute(0, command).code, sdk::OdinResult::kNotInitialized);
-  EXPECT_EQ(api->start(0, Channel::kRawPoint, defaults().streams.at(Channel::kRawPoint), 1000).code,
-            sdk::OdinResult::kNotInitialized);
-  api->disconnect(0);
-}
-TEST(LiveSdk, StreamFailuresIncludeOperationChannelAndResult) {
-  auto api = makeLiveSdk();
-  auto settings = defaults();
-  for (auto handle : {0u, 123456u}) {
-    for (auto channel : {Channel::kRawPoint, Channel::kTelemetry}) {
-      auto reply = api->start(handle, channel, settings.streams.at(channel), 1);
+  for (auto handle : {0u,123456u}) {
+    for (auto channel : {Channel::kRawPoint, Channel::kImage0}) {
+      const auto reply = api->start(handle, channel, defaults().streams.at(channel), 1);
       EXPECT_EQ(reply.code, sdk::OdinResult::kNotInitialized);
       EXPECT_NE(reply.message.find(channelName(channel)), std::string::npos);
       EXPECT_NE(reply.message.find("not initialized"), std::string::npos);
       EXPECT_NE(reply.message.find("SDK result 1"), std::string::npos);
-      EXPECT_NE(
-          reply.message.find(channel == Channel::kTelemetry ? "StartTelemetry" : "StartStream"),
-          std::string::npos);
+      EXPECT_NE(reply.message.find("StartStream"), std::string::npos);
     }
-    auto reply = api->close(handle, Channel::kRawPoint);
-    EXPECT_EQ(reply.code, sdk::OdinResult::kNotInitialized);
-    EXPECT_NE(reply.message.find("CloseStream(raw_point)"), std::string::npos);
-    EXPECT_NE(reply.message.find("SDK result 1"), std::string::npos);
+    EXPECT_EQ(api->close(handle, Channel::kRawPoint).code, sdk::OdinResult::kNotInitialized);
   }
+  api->disconnect(0);
 }
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   ros::Time::init();
+  auto log_initializer = makeLiveSdk();
   return RUN_ALL_TESTS();
 }

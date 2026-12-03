@@ -6,7 +6,6 @@
 
 #include "../ICapture.hpp"
 #include "ITransport.hpp"
-#include "odin_lidar_def.h"
 
 namespace odin {
 namespace sdk {
@@ -24,10 +23,9 @@ class NetworkCapture : public ICapture {
  public:
   /**
    * @brief Constructor
-   * @param transport Transport mode driving capture instantiation
-   *                  (e.g. UDP / TCP; future variants extend this enum).
+   * @param use_tcp true for TCP transport, false for UDP
    */
-  explicit NetworkCapture(OdinTransportMode transport = OdinTransportMode::kUdp);
+  explicit NetworkCapture(bool use_tcp = false);
   ~NetworkCapture() override;
 
   // ICapture interface
@@ -39,7 +37,7 @@ class NetworkCapture : public ICapture {
   std::unique_ptr<ITransport> transport_;
   std::atomic<bool> running_{false};
   RawDataCallback callback_;
-  OdinTransportMode transport_mode_;
+  bool use_tcp_;
 };
 
 }  // namespace sdk

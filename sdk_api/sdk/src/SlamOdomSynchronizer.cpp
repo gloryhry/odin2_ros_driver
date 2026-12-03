@@ -7,23 +7,15 @@ namespace odin {
 namespace sdk {
 
 namespace {
-// Helper to format a single queue entry as "seq:ts" for timestamp-based matching logs.
-template <typename Item>
-std::string FormatEntry(const Item& item) {
-  std::ostringstream oss;
-  oss << static_cast<int>(item.frame_count) << ":" << item.timestamp;
-  return oss.str();
-}
-
-// Helper to format queue entries as "seq:ts" pairs for timestamp-based matching logs.
+// Helper to format queue frame IDs as string for logging
 template <typename Queue>
-std::string FormatQueueEntries(const Queue& queue) {
+std::string FormatQueueIds(const Queue& queue) {
   std::ostringstream oss;
   oss << "[";
   bool first = true;
   for (const auto& item : queue) {
     if (!first) oss << ",";
-    oss << static_cast<int>(item.frame_count) << ":" << item.timestamp;
+    oss << static_cast<int>(item.frame_count);
     first = false;
   }
   oss << "]";
@@ -75,19 +67,13 @@ void SlamOdomSynchronizer::SetFrameTimeout(double timeout_sec) {
   frame_timeout_sec_ = timeout_sec;
 }
 
-void SlamOdomSynchronizer::SetTimestampMatchThresholdMilliseconds(
-    uint64_t threshold_milliseconds) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  timestamp_match_threshold_milliseconds_ = threshold_milliseconds;
-}
-
 bool SlamOdomSynchronizer::IsTimestampExpired(uint64_t current_ts, uint64_t old_ts) const {
   if (current_ts <= old_ts) return false;
   uint64_t diff = current_ts - old_ts;
 
-  // Wire timestamp is in nanoseconds (device hardware monotonic clock; see PROTOCOL.md §2.2).
-  // Convert diff to seconds and compare with timeout.
-  double diff_sec = static_cast<double>(diff) / 1e9;  // ns -> s
+  // Timestamp is in microseconds (device monotonic clock)
+  // Convert diff to seconds and compare with timeout
+  double diff_sec = static_cast<double>(diff) / 1e6;  // μs -> s
   return diff_sec > frame_timeout_sec_;
 }
 
@@ -95,8 +81,8 @@ uint64_t SlamOdomSynchronizer::TimestampDiffToMs(uint64_t current_ts, uint64_t o
   if (current_ts <= old_ts) return 0;
   uint64_t diff = current_ts - old_ts;
 
-  // Wire timestamp is in nanoseconds, convert to milliseconds.
-  return diff / 1000000;  // ns -> ms
+  // Timestamp is in microseconds, convert to milliseconds
+  return diff / 1000;  // μs -> ms
 }
 
 void SlamOdomSynchronizer::SetCallbacks(OdinSlamCallback slam_cb, void* slam_user,
@@ -113,7 +99,7 @@ void SlamOdomSynchronizer::SetSlamTransformFunction(SlamTransformFn transform_fn
   slam_transform_fn_ = transform_fn;
 }
 
-void SlamOdomSynchronizer::ProcessSlam(const OdinSlamPacket& packet) {
+void SlamOdomSynchronizer::ProcessSlam(const OdinPointCloudPacket& packet) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   // recordCSV
@@ -149,11 +135,10 @@ void SlamOdomSynchronizer::ProcessSlam(const OdinSlamPacket& packet) {
   while (slam_it != slam_queue_.end()) {
     if (IsTimestampExpired(packet.timestamp, slam_it->timestamp)) {
       LOG_WARN(
-          "SlamOdomSync: SLAM frame expired: discarded seq=%u ts=%llu, "
-          "incoming seq=%u ts=%llu, age=%lums\n",
-          slam_it->frame_count, slam_it->timestamp,
-          packet.frame_count, packet.timestamp,
-          TimestampDiffToMs(packet.timestamp, slam_it->timestamp));
+          "SlamOdomSync: SLAM frame expired, discarding frame_id=%u (age=%lums, incoming=%u), "
+          "discarded_ts=%llu, incoming_ts=%llu\n",
+          slam_it->frame_count, TimestampDiffToMs(packet.timestamp, slam_it->timestamp),
+          packet.frame_count, slam_it->timestamp, packet.timestamp);
       slam_it = slam_queue_.erase(slam_it);
     } else {
       ++slam_it;
@@ -162,11 +147,9 @@ void SlamOdomSynchronizer::ProcessSlam(const OdinSlamPacket& packet) {
 
   // Discard oldest frame when queue is full
   if (slam_queue_.size() >= max_frame_lag_) {
-    LOG_WARN(
-        "SlamOdomSync: SLAM queue full (%zu), incoming_seq=%u, waiting for odom within "
-        "timestamp tolerance, slam_entries=%s, odom_entries=%s\n",
-        slam_queue_.size(), packet.frame_count, FormatQueueEntries(slam_queue_).c_str(),
-        FormatQueueEntries(odom_queue_).c_str());
+    LOG_WARN("SlamOdomSync: SLAM queue full (%zu), incoming=%u, slam_ids=%s, odom_ids=%s\n",
+             slam_queue_.size(), packet.frame_count, FormatQueueIds(slam_queue_).c_str(),
+             FormatQueueIds(odom_queue_).c_str());
     while (slam_queue_.size() >= max_frame_lag_) {
       slam_queue_.pop_front();
     }
@@ -214,11 +197,10 @@ void SlamOdomSynchronizer::ProcessOdom(const OdinOdomPacket& packet, OdomSourceT
   while (odom_it != odom_queue_.end()) {
     if (IsTimestampExpired(packet.timestamp, odom_it->timestamp)) {
       LOG_WARN(
-          "SlamOdomSync: Odom frame expired: discarded seq=%u ts=%llu, "
-          "incoming seq=%u ts=%llu, age=%lums\n",
-          odom_it->frame_count, odom_it->timestamp,
-          packet.frame_count, packet.timestamp,
-          TimestampDiffToMs(packet.timestamp, odom_it->timestamp));
+          "SlamOdomSync: Odom frame expired, discarding frame_id=%u (age=%lums, incoming=%u), "
+          "discarded_ts=%llu, incoming_ts=%llu\n",
+          odom_it->frame_count, TimestampDiffToMs(packet.timestamp, odom_it->timestamp),
+          packet.frame_count, odom_it->timestamp, packet.timestamp);
       odom_it = odom_queue_.erase(odom_it);
     } else {
       ++odom_it;
@@ -227,11 +209,9 @@ void SlamOdomSynchronizer::ProcessOdom(const OdinOdomPacket& packet, OdomSourceT
 
   // Discard oldest frame when queue is full
   if (odom_queue_.size() >= max_frame_lag_) {
-    LOG_WARN(
-        "SlamOdomSync: Odom queue full (%zu), incoming_seq=%u, waiting for slam within "
-        "timestamp tolerance, slam_entries=%s, odom_entries=%s\n",
-        odom_queue_.size(), packet.frame_count, FormatQueueEntries(slam_queue_).c_str(),
-        FormatQueueEntries(odom_queue_).c_str());
+    LOG_WARN("SlamOdomSync: Odom queue full (%zu), incoming=%u, slam_ids=%s, odom_ids=%s\n",
+             odom_queue_.size(), packet.frame_count, FormatQueueIds(slam_queue_).c_str(),
+             FormatQueueIds(odom_queue_).c_str());
     while (odom_queue_.size() >= max_frame_lag_) {
       odom_queue_.pop_front();
     }
@@ -252,52 +232,42 @@ void SlamOdomSynchronizer::ProcessOdom(const OdinOdomPacket& packet, OdomSourceT
 void SlamOdomSynchronizer::TryMatch() {
   // Must be called with mutex_ locked
   //
-  // Sync strategy: match SLAM and Odom frames whose timestamps are within
-  // timestamp_match_threshold_ms_ of each other. Among all candidate pairs,
-  // pick the one with the smallest absolute timestamp difference.
+  // Sync strategy: match only when frame_id is exactly equal
+  // Search both queues to find matching frames
 
   if (slam_queue_.empty() || odom_queue_.empty()) {
     return;
   }
 
-  uint64_t threshold_ns = timestamp_match_threshold_milliseconds_ * 1000000ULL;
-
-  // Find the closest (slam, odom) pair within the threshold.
-  auto best_slam = slam_queue_.end();
-  auto best_odom = odom_queue_.end();
-  uint64_t best_diff_ns = threshold_ns + 1;
-
+  // Search SLAM queue for a frame matching any frame in Odom queue
   for (auto slam_it = slam_queue_.begin(); slam_it != slam_queue_.end(); ++slam_it) {
     for (auto odom_it = odom_queue_.begin(); odom_it != odom_queue_.end(); ++odom_it) {
-      uint64_t slam_ts = slam_it->timestamp;
-      uint64_t odom_ts = odom_it->timestamp;
-      uint64_t diff = (slam_ts > odom_ts) ? (slam_ts - odom_ts) : (odom_ts - slam_ts);
-      if (diff < best_diff_ns) {
-        best_diff_ns = diff;
-        best_slam = slam_it;
-        best_odom = odom_it;
+      if (slam_it->frame_count == odom_it->frame_count) {
+        // Found a match
+        if (slam_it->packet.timestamp != odom_it->packet.timestamp) {
+          LOG_WARN(
+              "SlamOdomSync: SLAM timestamp and odom timestamp mismatch,but seq[frame cout] is "
+              "same, slam=%lu, odom=%lu,slamSeq =%d odomSeq=%d\n",
+              slam_it->packet.timestamp, odom_it->packet.timestamp, slam_it->frame_count,
+              odom_it->frame_count);
+        }
+        if (slam_transform_fn_) {
+          slam_transform_fn_(slam_it->packet, odom_it->packet);
+        }
+
+        // Invoke SLAM callback (odom already published in ProcessOdom)
+        if (slam_callback_) {
+          slam_callback_(slam_it->packet, slam_user_data_);
+        }
+
+        // Remove matched frames
+        slam_queue_.erase(slam_it);
+        odom_queue_.erase(odom_it);
+        return;  // Match one pair at a time
       }
     }
   }
-
-  if (best_slam == slam_queue_.end() || best_odom == odom_queue_.end() ||
-      best_diff_ns > threshold_ns) {
-    // No pair within tolerance
-    return;
-  }
-
-  if (slam_transform_fn_) {
-    slam_transform_fn_(best_slam->packet, best_odom->packet);
-  }
-
-  // Invoke SLAM callback (odom already published in ProcessOdom)
-  if (slam_callback_) {
-    slam_callback_(best_slam->packet, slam_user_data_);
-  }
-
-  // Remove matched frames
-  slam_queue_.erase(best_slam);
-  odom_queue_.erase(best_odom);
+  // No match found, wait for more data
 }
 
 void SlamOdomSynchronizer::CleanupOldData() {

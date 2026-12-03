@@ -29,8 +29,8 @@ class Decoder {
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
   void reset(bool preserve_parameters = false);
-  std::vector<sensor_msgs::Image> decode(const sdk::OdinCameraPacket&, const std_msgs::Header&);
-  std::vector<DecodedFrame> submit(const sdk::OdinCameraPacket&, const DecodeContext&);
+  std::vector<sensor_msgs::Image> decode(const sdk::OdinImagePacket&, const std_msgs::Header&);
+  std::vector<DecodedFrame> submit(const sdk::OdinImagePacket&, const DecodeContext&);
   std::vector<DecodedFrame> poll();
   bool pending() const;
   bool active() const;

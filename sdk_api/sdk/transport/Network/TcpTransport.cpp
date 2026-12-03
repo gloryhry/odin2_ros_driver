@@ -19,32 +19,6 @@
 namespace odin {
 namespace sdk {
 
-namespace {
-
-// Suppress SIGPIPE when send() targets a peer that already closed the
-// connection. A library must not touch the process-wide SIGPIPE disposition
-// (signal(SIGPIPE, SIG_IGN) would silently change the host application's
-// behaviour), so we use the per-call MSG_NOSIGNAL flag on Linux/Android and the
-// SO_NOSIGPIPE socket option on macOS/BSD. Windows never raises SIGPIPE.
-#if defined(MSG_NOSIGNAL)
-constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-constexpr int kSendFlags = 0;
-#endif
-
-// Fallback for platforms that lack MSG_NOSIGNAL. Must be called on every socket
-// we may write to (connected client sockets), not on the listen socket.
-void SuppressSigPipe(int fd) {
-#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
-  int on = 1;
-  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&on), sizeof(on));
-#else
-  (void)fd;
-#endif
-}
-
-}  // namespace
-
 TcpTransport::TcpTransport() = default;
 
 TcpTransport::~TcpTransport() { Close(); }
@@ -80,8 +54,6 @@ bool TcpTransport::OpenAsClient() {
     LOG_ERROR("TcpTransport::OpenAsClient: socket() failed\n");
     return false;
   }
-
-  SuppressSigPipe(client_socket_);
 
   // Note: We use select() for receive timeout in ReceiveLoop, not SO_RCVTIMEO
   // Set send timeout only
@@ -208,8 +180,6 @@ bool TcpTransport::Connect(const ITransportAddress& remote_address) {
     return false;
   }
 
-  SuppressSigPipe(client_socket_);
-
   // Set connection timeout
   struct timeval tv;
   tv.tv_sec = 3;  // 3 second timeout
@@ -280,7 +250,7 @@ void TcpTransport::Close() {
   }
 
   connected_.store(false);
-  LOG_DEBUG("TcpTransport: closed\n");
+  LOG_INFO("TcpTransport: closed\n");
 }
 
 bool TcpTransport::IsOpen() const {
@@ -294,16 +264,7 @@ int TcpTransport::Send(const uint8_t* data, size_t length) {
   if (client_socket_ < 0) {
     return -1;
   }
-  // ReceiveLoop clears connected_ as soon as the peer closes (recv()==0 on FIN,
-  // or a recv/select error on RST) but deliberately leaves the fd open for
-  // Close() to reap. Writing to such a socket returns EPIPE and raises SIGPIPE,
-  // which would kill the host process. Report it as a plain send error instead
-  // so callers (heartbeat, command channel, algo downlink) fail gracefully.
-  if (!connected_.load()) {
-    return -1;
-  }
-  return static_cast<int>(
-      send(client_socket_, reinterpret_cast<const char*>(data), length, kSendFlags));
+  return static_cast<int>(send(client_socket_, reinterpret_cast<const char*>(data), length, 0));
 }
 
 void TcpTransport::SetReceiveCallback(TransportReceiveCallback callback) {
@@ -386,8 +347,6 @@ void TcpTransport::AcceptLoop() {
       }
       continue;
     }
-
-    SuppressSigPipe(new_client);
 
     char ip_str[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str));

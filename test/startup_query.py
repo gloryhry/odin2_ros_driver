@@ -7,7 +7,8 @@ import rospy
 import rostest
 from sensor_msgs.msg import PointCloud2
 from odin2_ros_driver.msg import DeviceStatus
-from odin2_ros_driver.srv import GetChannelConfig, SetStream
+from odin2_ros_driver.srv import SetStream
+from odin2_ros_driver.msg import StreamConfig
 
 
 class StartupQuery(unittest.TestCase):
@@ -23,8 +24,7 @@ class StartupQuery(unittest.TestCase):
             cloud = rospy.wait_for_message('/' + name + '/points_raw', PointCloud2, timeout=3)
             self.assertEqual(cloud.header.frame_id, name + '/lidar')
 
-        query = rospy.ServiceProxy('/fixed_first/get_channel_config', GetChannelConfig)
-        stream = query(0).effective
+        stream = StreamConfig(channel=0, enabled=True, format=255)
         stream.publish_rate = 5
         result = rospy.ServiceProxy('/fixed_first/set_stream', SetStream)(stream)
         self.assertTrue(result.result.success, result.result.message)

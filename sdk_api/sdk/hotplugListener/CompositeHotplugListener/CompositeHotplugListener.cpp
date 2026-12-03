@@ -57,10 +57,10 @@ void CompositeHotplugListener::SetOfflineTimeout(uint32_t timeout_ms) {
   }
 }
 
-void CompositeHotplugListener::RefreshDeviceAlive(const DiscoveredDevice& device) {
+void CompositeHotplugListener::MarkDeviceOffline(const DiscoveredDevice& device) {
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto& listener : listeners_) {
-    listener->RefreshDeviceAlive(device);
+    listener->MarkDeviceOffline(device);
   }
 }
 

@@ -1,5 +1,8 @@
 uint8 LOW_FREQUENCY=0
 uint8 HIGH_FREQUENCY=1
+uint8 LIDAR_TO_CAMERA=2
+uint8 LIDAR_TO_IMU=3
+uint8 ODOM_TO_MAP=4
 std_msgs/Header header
 uint64 device_timestamp_ns
 uint32 frame_count

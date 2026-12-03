@@ -6,36 +6,13 @@
 
 namespace odin_driver {
 enum class CommandKind {
-  Info,
-  Capabilities,
-  ChannelInfo,
-  GetDeviceMode,
-  SetDeviceMode,
-  GetSensorMode,
-  SetSensorMode,
-  GetFilters,
-  SetFilters,
-  GetAdaptive,
-  SetAdaptive,
-  GetSyncMode,
-  SetSyncMode,
-  Ptp,
-  GetNetwork,
-  SetNetwork,
-  ResetPose,
-  Restore,
-  Reboot,
-  Algo,
-  File
+  Info, Capabilities, FirmwareVersion, SetDeviceMode, SetSensorMode,
+  GetNetwork, SetNetwork, Reboot, File
 };
 struct Command {
   CommandKind kind = CommandKind::Info;
-  Channel channel = Channel::kRawPoint;
   uint8_t mode = 0;
-  sdk::OdinLidarFilterParams filters;
-  sdk::OdinAdaptiveFilterParam adaptive;
   sdk::NetworkAttribute network;
-  std::vector<uint8_t> bytes;
   bool upload = false;
   sdk::OdinFileType file_type = sdk::OdinFileType::kCalibrationFile;
   std::string path;
@@ -45,12 +22,7 @@ struct Command {
 struct Reply {
   sdk::OdinResult code = sdk::OdinResult::kOk;
   std::string message, firmware;
-  uint8_t mode = 0;
-  sdk::OdinLidarFilterParams filters;
-  sdk::OdinAdaptiveFilterParam adaptive;
   sdk::NetworkAttribute network;
-  sdk::OdinPtpSyncStatus ptp;
-  sdk::OdinChannelConfigInfo channel;
   std::vector<sdk::OdinSensorCapability> capabilities;
   bool ok() const {
     return code == sdk::OdinResult::kOk;

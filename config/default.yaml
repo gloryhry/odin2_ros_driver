@@ -8,4 +8,3 @@ devices:
     streams:
       raw_point: {enabled: true}
       imu: {enabled: true}
-      telemetry: {enabled: true, transport: tcp}

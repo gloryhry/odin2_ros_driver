@@ -1,6 +1,4 @@
 #include "OdinProtocol.hpp"
-#include "logger.h"
-#include <cstdio>
 #include <cstring>
 
 namespace odin {

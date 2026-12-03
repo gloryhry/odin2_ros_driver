@@ -8,7 +8,6 @@
 
 #include "OdinProtocol.hpp"
 #include "odin_lidar_def.h"
-#include "internal/odin_lidar_inner.h"
 
 namespace odin {
 namespace sdk {
@@ -42,19 +41,15 @@ struct TcpStreamBuffer {
  * @brief Point cloud frame assembly state
  */
 struct PointFrameState {
-  OdinPointCloudPacketFull packet;
-  uint16_t expected_chunks = 0;   ///< header.chunk_count of the in-progress frame
-  uint16_t received_chunks = 0;   ///< chunks accumulated so far
-  uint16_t last_chunk_index = 0;  ///< last seen chunk_index (gap detection)
-  bool last_chunk_received = false;  ///< true if the frame was closed by last_chunk flag
+  OdinPointCloudPacket packet;
+  uint16_t last_udp_seq = 0;
+  uint16_t udp_segments = 0;
   bool active = false;
-
+  
   void Reset() {
-    packet = OdinPointCloudPacketFull();
-    expected_chunks = 0;
-    received_chunks = 0;
-    last_chunk_index = 0;
-    last_chunk_received = false;
+    packet = OdinPointCloudPacket();
+    last_udp_seq = 0;
+    udp_segments = 0;
     active = false;
   }
 };
@@ -63,36 +58,19 @@ struct PointFrameState {
  * @brief Image frame assembly state
  */
 struct ImageFrameState {
-  OdinImagePacketFull packet;
-  uint16_t expected_chunks = 0;   ///< header.chunk_count of the in-progress frame
-  uint16_t received_chunks = 0;   ///< chunks accumulated so far
-  uint16_t last_chunk_index = 0;  ///< last seen chunk_index (gap detection)
+  OdinImagePacket packet;
+  uint16_t last_udp_seq = 0;
+  uint16_t udp_segments = 0;
+  uint8_t last_byte = 0;
+  bool last_byte_valid = false;
   bool active = false;
-
+  
   void Reset() {
-    packet = OdinImagePacketFull();
-    expected_chunks = 0;
-    received_chunks = 0;
-    last_chunk_index = 0;
-    active = false;
-  }
-};
-
-/**
- * @brief H264 frame assembly state
- */
-struct H264FrameState {
-  OdinCameraPacket packet;
-  uint16_t expected_chunks = 0;
-  uint16_t received_chunks = 0;
-  uint16_t last_chunk_index = 0;
-  bool active = false;
-
-  void Reset() {
-    packet = OdinCameraPacket();
-    expected_chunks = 0;
-    received_chunks = 0;
-    last_chunk_index = 0;
+    packet = OdinImagePacket();
+    last_udp_seq = 0;
+    udp_segments = 0;
+    last_byte = 0;
+    last_byte_valid = false;
     active = false;
   }
 };
@@ -105,92 +83,59 @@ struct H264FrameState {
  */
 class OdinFrameAssembler {
  public:
-  OdinFrameAssembler(OdinDeviceHandle handle, OdinTransportMode transport);
+  OdinFrameAssembler(OdinDeviceHandle handle, bool use_tcp);
   ~OdinFrameAssembler() = default;
 
   // Callback types
   using PointCloudCallback = std::function<void(const OdinPointCloudPacket&)>;
   using SlamCallback = std::function<void(const OdinSlamPacket&)>;
-  using ImageCallback = std::function<void(const OdinCameraPacket&)>;
-  using H264Callback = std::function<void(const OdinCameraPacket&)>;
+  using ImageCallback = std::function<void(const OdinImagePacket&)>;
   using ImuCallback = std::function<void(const OdinImuPacket&)>;
   using OdomCallback = std::function<void(const OdinOdomPacket&, OdomSourceType)>;
-  using TfCallback = std::function<void(const OdinTfPacket&)>;
 
   // Set callbacks
-  // Format stamped on frames emitted via the image (non-H264) path, e.g.
-  // kImageMjpeg or kImageNv12. Set from the StartStream config so EmitImageFrame
-  // reports what the device was actually asked to send.
-  void SetImageFormat(OdinDataFormat format) { image_format_ = format; }
   void SetPointCloudCallback(PointCloudCallback cb) { point_cloud_cb_ = cb; }
   void SetSlamCallback(SlamCallback cb) { slam_cb_ = cb; }
   void SetImageCallback(ImageCallback cb) { image_cb_ = cb; }
-  void SetH264Callback(H264Callback cb) { h264_cb_ = cb; }
   void SetImuCallback(ImuCallback cb) { imu_cb_ = cb; }
   void SetOdomCallback(OdomCallback cb) { odom_cb_ = cb; }
-  void SetTfCallback(TfCallback cb) { tf_cb_ = cb; }
 
   // Process raw data for different channel types
   void ProcessRawPointData(const uint8_t* data, size_t length);
   void ProcessSlamPointData(const uint8_t* data, size_t length);
   void ProcessImageData(const uint8_t* data, size_t length);
-  void ProcessH264Data(const uint8_t* data, size_t length);
   void ProcessImuData(const uint8_t* data, size_t length);
   void ProcessOdomData(const uint8_t* data, size_t length);
-  void ProcessTfData(const uint8_t* data, size_t length);
 
   // Reset state
   void Reset();
 
  private:
   // Parsing helpers
-  bool ParsePointCloudPacket(const uint8_t* data, size_t length, OdinPointCloudPacketFull* packet);
-  bool ParseImagePacket(const uint8_t* data, size_t length, OdinImagePacketFull* packet);
-  bool ParseOdomPacket(const uint8_t* data, size_t length, OdinOdomPacketFull* packet);
-  bool ParseTfPacket(const uint8_t* data, size_t length, OdinTfPacketFull* packet);
+  bool ParsePointCloudPacket(const uint8_t* data, size_t length, OdinPointCloudPacket* packet);
+  bool ParseImagePacket(const uint8_t* data, size_t length, OdinImagePacket* packet);
+  bool ParseImuPacket(const uint8_t* data, size_t length, OdinImuPacket* packet);
+  bool ParseOdomPacket(const uint8_t* data, size_t length, OdinOdomPacket* packet);
 
-  // Frame assembly (v2: driven by chunk_index + chunk_count + flags.last_chunk)
-  void ProcessPointFragment(const OdinPointCloudPacketFull& fragment, bool is_slam,
-                            uint16_t chunk_index, bool last_chunk);
+  // Frame assembly
+  void ProcessPointFragment(const OdinPointCloudPacket& fragment, bool is_slam);
   void EmitPointFrame(bool is_slam);
-  // Fill `lost_chunks` worth of zero points into the in-progress point frame
-  // when a chunk_index gap is detected, preserving spatial layout downstream.
-  void PadZerosAtGapPosition(uint16_t lost_chunks, bool is_slam);
-  // Pad the converted float point vector with zero-valued points so the
-  // emitted frame always carries the expected point count even when tail
-  // chunks were lost. Templated on the float point type.
-  template <typename FloatPoint>
-  void PadZerosForTailLoss(std::vector<FloatPoint>& points,
-                                 PointFrameState& state,
-                                 size_t src_point_size, bool is_slam);
-  void ProcessImageFragment(const OdinImagePacketFull& fragment,
-                            uint16_t chunk_index, bool last_chunk);
+  void ProcessImageFragment(const OdinImagePacket& fragment);
   void EmitImageFrame();
-  void ProcessH264Fragment(const OdinCameraPacket& fragment,
-                           uint16_t chunk_index, bool last_chunk);
-  void EmitH264Frame();
+  bool DetectJpegTerminator(const std::vector<uint8_t>& chunk);
+  void FillLostPacketsWithZeros(uint16_t lost_packets, size_t points_per_packet, bool is_slam);
+  uint16_t ExpectedPointUdpCount() const;
 
   // TCP buffer processing
   void ProcessTcpBuffer(std::function<void(const uint8_t*, size_t)> handler);
 
   OdinDeviceHandle handle_;
-  OdinTransportMode transport_mode_;
-  // Payload format for the image (non-H264) assembly path; see SetImageFormat.
-  OdinDataFormat image_format_ = OdinDataFormat::kImageMjpeg;
-
-  // Whether the underlying transport is stream-oriented (requires TCP-style
-  // buffered reassembly) versus datagram-oriented (one packet == one frame
-  // chunk). Centralised here so future transports only need updating in one
-  // place.
-  bool IsStreamTransport() const {
-    return transport_mode_ == OdinTransportMode::kTcp;
-  }
+  bool use_tcp_;
 
   // Frame states
   PointFrameState raw_point_state_;
   PointFrameState slam_point_state_;
   ImageFrameState image_state_;
-  H264FrameState h264_state_;
   std::mutex frame_mutex_;
 
   // TCP buffer
@@ -201,10 +146,8 @@ class OdinFrameAssembler {
   PointCloudCallback point_cloud_cb_;
   SlamCallback slam_cb_;
   ImageCallback image_cb_;
-  H264Callback h264_cb_;
   ImuCallback imu_cb_;
   OdomCallback odom_cb_;
-  TfCallback tf_cb_;
 };
 
 }  // namespace sdk

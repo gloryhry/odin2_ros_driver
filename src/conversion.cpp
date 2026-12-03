@@ -38,7 +38,20 @@ sensor_msgs::PointCloud2 cloud(const std_msgs::Header& h, size_t count, uint32_t
   out.fields = {field("x", 0, 7), field("y", 4, 7), field("z", 8, 7)};
   return out;
 }
-geometry_msgs::Quaternion quaternion(const float* q) {
+constexpr double kOdomScale = 1e-6;
+template <class T>
+T record(const std::vector<uint8_t>& bytes, size_t index) {
+  T value{};
+  std::memcpy(&value, bytes.data() + index * sizeof(T), sizeof(T));
+  return value;
+}
+size_t records(size_t bytes, size_t size, uint16_t declared) {
+  const auto available = bytes / size;
+  return declared > 0 && declared < available ? declared : available;
+}
+geometry_msgs::Quaternion quaternion(const int64_t* input) {
+  double q[4];
+  for (size_t i = 0; i < 4; ++i) q[i] = static_cast<double>(input[i]) * kOdomScale;
   double norm = 0;
   for (int i = 0; i < 4; ++i)
     norm += static_cast<double>(q[i]) * q[i];
@@ -57,12 +70,13 @@ sensor_msgs::PointCloud2 rawCloud(const sdk::OdinPointCloudPacket& p, const std_
   constexpr uint32_t kPointStep = 18;
   constexpr size_t kPointsPerGroup = 256 * 6;
   constexpr float kSubframeInterval = 1.0f / 328.5f;
-  auto out = cloud(h, p.points.size(), kPointStep);
+  const auto count = records(p.payload.size(), sizeof(sdk::OdinRawPoint<float>), p.point_count);
+  auto out = cloud(h, count, kPointStep);
   out.fields.push_back(field("intensity", 12, sensor_msgs::PointField::UINT8));
   out.fields.push_back(field("confidence", 13, sensor_msgs::PointField::UINT8));
   out.fields.push_back(field("offset_time", 14, sensor_msgs::PointField::FLOAT32));
-  for (size_t i = 0; i < p.points.size(); ++i) {
-    const auto& v = p.points[i];
+  for (size_t i = 0; i < count; ++i) {
+    const auto v = record<sdk::OdinRawPoint<float>>(p.payload, i);
     const bool bad = invalid(v);
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const size_t at = i * kPointStep;
@@ -78,10 +92,11 @@ sensor_msgs::PointCloud2 rawCloud(const sdk::OdinPointCloudPacket& p, const std_
   return out;
 }
 sensor_msgs::PointCloud2 slamCloud(const sdk::OdinSlamPacket& p, const std_msgs::Header& h) {
-  auto out = cloud(h, p.points.size(), 16);
+  const auto count = records(p.payload.size(), sizeof(sdk::OdinSlamPoint<float>), p.point_count);
+  auto out = cloud(h, count, 16);
   out.fields.push_back(field("rgba", 12, 6));
-  for (size_t i = 0; i < p.points.size(); ++i) {
-    const auto& v = p.points[i];  // world-transformed points can legitimately have x <= 0
+  for (size_t i = 0; i < count; ++i) {
+    const auto v = record<sdk::OdinSlamPoint<float>>(p.payload, i);  // world-transformed points can legitimately have x <= 0
     const bool bad = !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
                      (v.x == 0 && v.y == 0 && v.z == 0);
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -91,6 +106,18 @@ sensor_msgs::PointCloud2 slamCloud(const sdk::OdinSlamPacket& p, const std_msgs:
     uint32_t rgba = (uint32_t(v.a) << 24) | (uint32_t(v.r) << 16) | (uint32_t(v.g) << 8) | v.b;
     put(out.data, i * 16 + 12, rgba);
   }
+  return out;
+}
+sdk::OdinImuSample imuSample(const sdk::OdinImuPacket& p) {
+  if (p.payload.size() != sizeof(sdk::OdinImuSample))
+    throw std::runtime_error("SDK IMU callback must contain one 40-byte sample");
+  return record<sdk::OdinImuSample>(p.payload, 0);
+}
+std::vector<sdk::OdinOdomData> odomSamples(const sdk::OdinOdomPacket& p) {
+  const auto count = records(p.payload.size(), sizeof(sdk::OdinOdomData), p.data_count);
+  std::vector<sdk::OdinOdomData> out;
+  out.reserve(count);
+  for (size_t i = 0; i < count; ++i) out.push_back(record<sdk::OdinOdomData>(p.payload, i));
   return out;
 }
 sensor_msgs::Imu imuMessage(const sdk::OdinImuSample& p, const std_msgs::Header& h) {
@@ -111,107 +138,70 @@ sensor_msgs::Imu imuMessage(const sdk::OdinImuSample& p, const std_msgs::Header&
   return out;
 }
 nav_msgs::Odometry odomMessage(const sdk::OdinOdomData& p, const std_msgs::Header& h,
-                               const DeviceSettings& cfg) {
+                               const DeviceSettings& cfg, const std::string& child_frame) {
   nav_msgs::Odometry out;
   out.header = h;
-  out.child_frame_id = prefixedFrame(cfg, "imu");
+  out.child_frame_id = prefixedFrame(cfg, child_frame);
   for (int i = 0; i < 3; ++i)
     if (!std::isfinite(p.pos[i]) || !std::isfinite(p.linear_velocity[i]) ||
         !std::isfinite(p.angular_velocity[i]))
       throw std::runtime_error("non-finite odometry");
-  out.pose.pose.position.x = p.pos[0];
-  out.pose.pose.position.y = p.pos[1];
-  out.pose.pose.position.z = p.pos[2];
+  out.pose.pose.position.x = static_cast<double>(p.pos[0]) * kOdomScale;
+  out.pose.pose.position.y = static_cast<double>(p.pos[1]) * kOdomScale;
+  out.pose.pose.position.z = static_cast<double>(p.pos[2]) * kOdomScale;
   out.pose.pose.orientation = quaternion(p.orient);
-  out.twist.twist.linear.x = p.linear_velocity[0];
-  out.twist.twist.linear.y = p.linear_velocity[1];
-  out.twist.twist.linear.z = p.linear_velocity[2];
-  out.twist.twist.angular.x = p.angular_velocity[0];
-  out.twist.twist.angular.y = p.angular_velocity[1];
-  out.twist.twist.angular.z = p.angular_velocity[2];
+  out.twist.twist.linear.x = static_cast<double>(p.linear_velocity[0]) * kOdomScale;
+  out.twist.twist.linear.y = static_cast<double>(p.linear_velocity[1]) * kOdomScale;
+  out.twist.twist.linear.z = static_cast<double>(p.linear_velocity[2]) * kOdomScale;
+  out.twist.twist.angular.x = static_cast<double>(p.angular_velocity[0]) * kOdomScale;
+  out.twist.twist.angular.y = static_cast<double>(p.angular_velocity[1]) * kOdomScale;
+  out.twist.twist.angular.z = static_cast<double>(p.angular_velocity[2]) * kOdomScale;
   std::copy(cfg.pose_covariance.begin(), cfg.pose_covariance.end(), out.pose.covariance.begin());
   std::copy(cfg.twist_covariance.begin(), cfg.twist_covariance.end(), out.twist.covariance.begin());
   return out;
 }
 odin2_ros_driver::OdomPacket odomPacket(const sdk::OdinOdomPacket& p, const std_msgs::Header& h,
-                                        uint8_t type) {
+                                        sdk::OdomSourceType type) {
   odin2_ros_driver::OdomPacket out;
   out.header = h;
-  out.device_timestamp_ns = p.timestamp;
+  out.device_timestamp_ns = packetTimestampNs(OdomEnvelope{p, type});
   out.frame_count = p.frame_count;
-  out.source_type = type;
-  for (const auto& v : p.data) {
+  out.source_type = static_cast<uint8_t>(type);
+  for (const auto& v : odomSamples(p)) {
     odin2_ros_driver::OdomSample s;
-    s.position.x = v.pos[0];
-    s.position.y = v.pos[1];
-    s.position.z = v.pos[2];
-    s.orientation.x = v.orient[0];
-    s.orientation.y = v.orient[1];
-    s.orientation.z = v.orient[2];
-    s.orientation.w = v.orient[3];
-    s.linear_velocity.x = v.linear_velocity[0];
-    s.linear_velocity.y = v.linear_velocity[1];
-    s.linear_velocity.z = v.linear_velocity[2];
-    s.angular_velocity.x = v.angular_velocity[0];
-    s.angular_velocity.y = v.angular_velocity[1];
-    s.angular_velocity.z = v.angular_velocity[2];
-    std::copy(v.cov, v.cov + 18, s.sdk_covariance.begin());
+    s.position.x = static_cast<double>(v.pos[0]) * kOdomScale;
+    s.position.y = static_cast<double>(v.pos[1]) * kOdomScale;
+    s.position.z = static_cast<double>(v.pos[2]) * kOdomScale;
+    s.orientation.x = static_cast<double>(v.orient[0]) * kOdomScale;
+    s.orientation.y = static_cast<double>(v.orient[1]) * kOdomScale;
+    s.orientation.z = static_cast<double>(v.orient[2]) * kOdomScale;
+    s.orientation.w = static_cast<double>(v.orient[3]) * kOdomScale;
+    s.linear_velocity.x = static_cast<double>(v.linear_velocity[0]) * kOdomScale;
+    s.linear_velocity.y = static_cast<double>(v.linear_velocity[1]) * kOdomScale;
+    s.linear_velocity.z = static_cast<double>(v.linear_velocity[2]) * kOdomScale;
+    s.angular_velocity.x = static_cast<double>(v.angular_velocity[0]) * kOdomScale;
+    s.angular_velocity.y = static_cast<double>(v.angular_velocity[1]) * kOdomScale;
+    s.angular_velocity.z = static_cast<double>(v.angular_velocity[2]) * kOdomScale;
+    for (size_t i = 0; i < 18; ++i)
+      s.sdk_covariance[i] = static_cast<double>(v.cov[i]) * kOdomScale;
     s.source_type = v.type;
     out.samples.push_back(s);
   }
   return out;
 }
-geometry_msgs::TransformStamped tfMessage(const sdk::OdinTfPacket& p, const std_msgs::Header& h,
-                                          const DeviceSettings& cfg) {
+geometry_msgs::TransformStamped odomToTransform(const sdk::OdinOdomData& p,
+    const std_msgs::Header& h, const DeviceSettings& cfg, const std::string& parent_frame,
+    const std::string& child_frame) {
   geometry_msgs::TransformStamped out;
   out.header = h;
-  out.header.frame_id = prefixedFrame(cfg, p.frame_id);
-  out.child_frame_id = prefixedFrame(cfg, p.child_frame_id);
+  out.header.frame_id = prefixedFrame(cfg, parent_frame);
+  out.child_frame_id = prefixedFrame(cfg, child_frame);
   if (out.header.frame_id == out.child_frame_id)
     throw std::runtime_error("TF parent equals child");
-  for (float v : p.translation)
-    if (!std::isfinite(v))
-      throw std::runtime_error("non-finite TF translation");
-  out.transform.translation.x = p.translation[0];
-  out.transform.translation.y = p.translation[1];
-  out.transform.translation.z = p.translation[2];
-  out.transform.rotation = quaternion(p.rotation);
+  out.transform.translation.x = static_cast<double>(p.pos[0]) * kOdomScale;
+  out.transform.translation.y = static_cast<double>(p.pos[1]) * kOdomScale;
+  out.transform.translation.z = static_cast<double>(p.pos[2]) * kOdomScale;
+  out.transform.rotation = quaternion(p.orient);
   return out;
-}
-odin2_ros_driver::Telemetry telemetryMessage(const sdk::OdinTelemetryPacket& p,
-                                             const std_msgs::Header& h) {
-  odin2_ros_driver::Telemetry out;
-  out.header = h;
-  out.device_timestamp_ns = p.timestamp;
-  out.frame_count = p.frame_count;
-  out.uptime_s = p.data.uptime_s;
-  out.cpu_pct = p.data.cpu_pct;
-  out.mem_used_kb = p.data.mem_used_kb;
-  out.mem_total_kb = p.data.mem_total_kb;
-  out.mem_use_rate = p.data.mem_use_rate;
-  out.load_1 = p.data.load_1;
-  out.load_5 = p.data.load_5;
-  out.load_15 = p.data.load_15;
-  return out;
-}
-bool cameraKeyframe(const sdk::OdinCameraPacket& p) {
-  if (p.format == sdk::OdinDataFormat::kImageMjpeg || p.format == sdk::OdinDataFormat::kImageNv12)
-    return true;
-  for (size_t i = 0; i + 4 < p.payload.size(); ++i) {
-    size_t n = 0;
-    if (p.payload[i] == 0 && p.payload[i + 1] == 0 && p.payload[i + 2] == 1)
-      n = i + 3;
-    else if (p.payload[i] == 0 && p.payload[i + 1] == 0 && p.payload[i + 2] == 0 &&
-             p.payload[i + 3] == 1)
-      n = i + 4;
-    if (!n || n >= p.payload.size())
-      continue;
-    unsigned type =
-        p.format == sdk::OdinDataFormat::kImageH265 ? (p.payload[n] >> 1) & 63 : p.payload[n] & 31;
-    if ((p.format == sdk::OdinDataFormat::kImageH264 && type == 5) ||
-        (p.format == sdk::OdinDataFormat::kImageH265 && type >= 16 && type <= 21))
-      return true;
-  }
-  return false;
 }
 }  // namespace odin_driver

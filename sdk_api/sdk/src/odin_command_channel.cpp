@@ -85,6 +85,7 @@ void CommandChannel::Stop() {
   for (const auto &item : leftovers) {
     if (item.second.callback) {
       OdinCommandResponse response;
+      response.device = config_.device_handle;
       response.seq = item.first;
       response.cmd_id = item.second.cmd_id;
       item.second.callback(OdinResult::kStopped, &response, item.second.client_data);
@@ -214,6 +215,7 @@ void CommandChannel::HandlePacket(const uint8_t *data, size_t length,
   OdinCommandResponse response;
   response.seq = static_cast<uint16_t>(packet->GetSequence());
   response.cmd_id = static_cast<uint16_t>(packet->GetCommandId());
+  response.device = config_.device_handle;
   if (packet->GetPayload() && packet->GetPayloadSize() > 0) {
     response.payload.assign(packet->GetPayload(), packet->GetPayload() + packet->GetPayloadSize());
   }
@@ -249,6 +251,7 @@ void CommandChannel::CleanupTimeouts() {
     const PendingCommand &pending = item.first;
     if (pending.callback) {
       OdinCommandResponse response;
+      response.device = config_.device_handle;
       response.seq = item.second;
       response.cmd_id = pending.cmd_id;
       pending.callback(OdinResult::kTimeout, &response, pending.client_data);

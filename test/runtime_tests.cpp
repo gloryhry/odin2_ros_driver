@@ -2,6 +2,9 @@
 #include <diagnostic_msgs/DiagnosticArray.h>
 #include <sensor_msgs/CompressedImage.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <nav_msgs/Odometry.h>
+#include <tf2_msgs/TFMessage.h>
+#include <thread>
 
 #include <algorithm>
 #include <atomic>
@@ -52,14 +55,11 @@ class FeedSdk : public SdkFacade {
     Reply out;
     if (command.kind == CommandKind::SetDeviceMode)
       mode_ = command.mode;
-    out.mode = mode_;
     if (command.kind == CommandKind::Capabilities) {
       for (auto channel : channels()) {
         sdk::OdinSensorCapability cap;
         cap.channel = channel;
-        cap.modes.push_back({16, 16, 25, static_cast<sdk::OdinDataFormat>(15)});
-        if (channel == Channel::kImage0 || channel == Channel::kImage1)
-          cap.modes.push_back({2, 2, 25, sdk::OdinDataFormat::kImageNv12});
+        cap.modes.push_back({16, 16, 25, sdk::OdinDataFormat::kImageMjpeg});
         out.capabilities.push_back(cap);
       }
     }
@@ -142,11 +142,13 @@ std::atomic<unsigned> Running::names_{0};
 sdk::OdinPointCloudPacket cloud(uint32_t sequence, uint64_t time) {
   sdk::OdinPointCloudPacket p;
   p.frame_count = sequence;
-  p.timestamp = time;
+  p.timestamp = time == UINT64_MAX ? time : time / 1000;
   sdk::OdinRawPoint<float> point;
   point.x = 1000;
   point.y = sequence;
-  p.points.push_back(point);
+  p.point_count = 1;
+  p.payload.resize(sizeof(point));
+  std::memcpy(p.payload.data(), &point, sizeof(point));
   return p;
 }
 float cloudY(const sensor_msgs::PointCloud2& p) {
@@ -213,33 +215,6 @@ TEST(Runtime, SequenceWrapAndSmallReorderingDoNotResetEpoch) {
   EXPECT_EQ(device.status.values().back().clock_resets, resets);
 }
 
-std::vector<std::vector<uint8_t>> accessUnits(const std::string& name, bool hevc) {
-  const char* fixtures = std::getenv("ODIN_TEST_FIXTURES");
-  if (!fixtures)
-    throw std::runtime_error("ODIN_TEST_FIXTURES is required");
-  std::ifstream input(std::string(fixtures) + "/" + name, std::ios::binary);
-  std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
-  std::vector<size_t> starts;
-  for (size_t i = 0; i + 4 < bytes.size(); ++i) {
-    size_t length = 0;
-    if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1)
-      length = 3;
-    else if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1)
-      length = 4;
-    if (!length)
-      continue;
-    const auto type = hevc ? (bytes[i + length] >> 1) & 63 : bytes[i + length] & 31;
-    if (type == (hevc ? 35 : 9))
-      starts.push_back(i);
-    i += length - 1;
-  }
-  std::vector<std::vector<uint8_t>> out;
-  for (size_t i = 0; i < starts.size(); ++i)
-    out.emplace_back(bytes.begin() + (i ? starts[i] : 0),
-                     bytes.begin() + (i + 1 < starts.size() ? starts[i + 1] : bytes.size()));
-  return out;
-}
-
 decoding::Discovery software() {
   return [](sdk::OdinDataFormat format) {
     auto candidates = decoding::discover(format);
@@ -249,47 +224,6 @@ decoding::Discovery software() {
     return candidates;
   };
 }
-
-class EncodedContinuity : public testing::TestWithParam<bool> {};
-TEST_P(EncodedContinuity, LowImageRatePreservesEveryReferencePacketAndDecodability) {
-  const bool hevc = GetParam();
-  auto units = accessUnits(hevc ? "sequence.h265" : "sequence.h264", hevc);
-  ASSERT_EQ(units.size(), 8u);
-  auto cfg = settings();
-  auto& stream = cfg.streams.at(Channel::kImage0);
-  stream.enabled = true;
-  stream.publish_rate = 1;
-  stream.mode.format = hevc ? sdk::OdinDataFormat::kImageH265 : sdk::OdinDataFormat::kImageH264;
-  Running device(cfg, software());
-  Inbox<odin2_ros_driver::EncodedFrame> encoded(device.node, "camera0/encoded");
-  Inbox<sensor_msgs::Image> images(device.node, "camera0/image_raw");
-  ASSERT_TRUE(device.ready());
-  for (size_t i = 0; i < units.size(); ++i) {
-    sdk::OdinCameraPacket p;
-    p.format = stream.mode.format;
-    p.frame_count = i + 1;
-    p.timestamp = 1000000000ULL + i * 40000000;
-    p.payload = units[i];
-    device.sdk->emit(Channel::kImage0, p);
-    ros::WallDuration(.04).sleep();
-  }
-  ASSERT_TRUE(until([&] { return encoded.values().size() == units.size(); }));
-  ASSERT_TRUE(until([&] { return !images.values().empty(); }));
-  EXPECT_EQ(images.values().size(), 1u);
-  auto captured = encoded.values();
-  Decoder receiver(software(), [] { return std::chrono::steady_clock::now(); });
-  size_t decoded = 0;
-  for (size_t i = 0; i < captured.size(); ++i) {
-    EXPECT_EQ(captured[i].frame_count, i + 1);
-    EXPECT_EQ(captured[i].data, units[i]);
-    sdk::OdinCameraPacket p;
-    p.format = stream.mode.format;
-    p.payload = captured[i].data;
-    decoded += receiver.decode(p, captured[i].header).size();
-  }
-  EXPECT_EQ(decoded, 8u);
-}
-INSTANTIATE_TEST_SUITE_P(Video, EncodedContinuity, testing::Bool());
 
 // Block inside the decoder boundary while SDK callbacks and other workers can
 // invalidate the packet. The guard must die before Running joins its workers.
@@ -336,11 +270,10 @@ decoding::Discovery blockingDecoder(const std::shared_ptr<DecodeGate>& gate) {
                                              }}};
   };
 }
-sdk::OdinCameraPacket camera(uint32_t sequence, uint64_t timestamp) {
-  sdk::OdinCameraPacket packet;
+sdk::OdinImagePacket camera(uint32_t sequence, uint64_t timestamp) {
+  sdk::OdinImagePacket packet;
   packet.frame_count = sequence;
-  packet.timestamp = timestamp;
-  packet.format = sdk::OdinDataFormat::kImageMjpeg;
+  packet.timestamp = timestamp == UINT64_MAX ? timestamp : timestamp / 1000;
   packet.payload = {0xff, 0xd8, 0xff, 0xd9};
   return packet;
 }
@@ -407,27 +340,6 @@ TEST(Runtime, EncodedOnlyAndUninitializedCameraDoNotWarnAboutCpuFallback) {
   device.sdk->emit(Channel::kImage0, camera(1, 1000000000ULL));
   ASSERT_TRUE(until([&] { return diagnosticMatches(diagnostics, cfg.name,
       diagnostic_msgs::DiagnosticStatus::WARN, "camera1 has no recent data"); }));
-}
-
-TEST(Runtime, RawNv12ConversionDoesNotWarnAboutCpuDecoding) {
-  auto cfg = settings();
-  cfg.name = "nv12_diagnostics";
-  cfg.streams.at(Channel::kImage0).enabled = true;
-  cfg.streams.at(Channel::kImage0).mode.format = sdk::OdinDataFormat::kImageNv12;
-  cfg.streams.at(Channel::kImage0).mode.width = 2;
-  cfg.streams.at(Channel::kImage0).mode.height = 2;
-  Running device(cfg, software());
-  Inbox<diagnostic_msgs::DiagnosticArray> diagnostics(device.node, "/diagnostics");
-  Inbox<sensor_msgs::Image> images(device.node, "camera0/image_raw");
-  ASSERT_TRUE(device.ready());
-  auto packet = camera(1, 1000000000ULL);
-  packet.format = sdk::OdinDataFormat::kImageNv12;
-  packet.width = packet.height = 2;
-  packet.payload = {16, 16, 16, 16, 128, 128};
-  device.sdk->emit(Channel::kImage0, packet);
-  ASSERT_TRUE(until([&] { return !images.values().empty(); }));
-  ASSERT_TRUE(until([&] { return diagnosticMatches(diagnostics, cfg.name,
-      diagnostic_msgs::DiagnosticStatus::OK, "running"); }));
 }
 
 bool channelMatches(const odin2_ros_driver::DeviceStatus& status, Channel channel,
@@ -564,6 +476,104 @@ TEST(Runtime, ForwardSequenceGapFencesInFlightDecodeAndPublishesFreshIndependent
   EXPECT_EQ(encoded.values().size(), 1u);
   EXPECT_EQ(device.status.values().back().clock_resets, initial.clock_resets);
   EXPECT_EQ(device.status.values().back().reconnects, initial.reconnects);
+}
+
+OdomEnvelope odometry(uint8_t source, uint32_t seq, uint64_t us) {
+  sdk::OdinOdomPacket p;
+  p.frame_count = seq;
+  p.timestamp = us;
+  p.data_count = 0;
+  sdk::OdinOdomData value{};
+  value.pos[0] = 1000000;
+  value.orient[3] = 1000000;
+  value.type = source;
+  p.payload.resize(sizeof(value));
+  std::memcpy(p.payload.data(), &value, sizeof(value));
+  return {p, static_cast<sdk::OdomSourceType>(source)};
+}
+TEST(Runtime, MultiplexedOdometrySourcesKeepIndependentSequenceAndTime) {
+  auto cfg = settings();
+  cfg.streams.at(Channel::kOdom).enabled = true;
+  Running device(cfg);
+  Inbox<nav_msgs::Odometry> lf(device.node, "odom_lf"), hf(device.node, "odom_hf");
+  Inbox<nav_msgs::Odometry> cam(device.node, "odom_lidar2cam"), imu(device.node, "odom_lidar2imu");
+  ASSERT_TRUE(device.ready());
+  ASSERT_TRUE(until([&] {
+    return lf.subscriber.getNumPublishers() && hf.subscriber.getNumPublishers() &&
+           cam.subscriber.getNumPublishers() && imu.subscriber.getNumPublishers();
+  }));
+  std::vector<std::thread> feeds;
+  for (uint8_t type = 0; type < 5; ++type)
+    feeds.emplace_back([&,type] {
+      for (uint32_t frame = 1; frame <= 2; ++frame)
+        device.sdk->emit(Channel::kOdom, odometry(type, frame, 1000000 + type * 50 + frame * 100));
+    });
+  for (auto& feed : feeds) feed.join();
+  ASSERT_TRUE(until([&] {
+    return lf.values().size() == 2 && hf.values().size() == 2 &&
+           cam.values().size() == 2 && imu.values().size() == 2;
+  }));
+  EXPECT_EQ(lf.values()[0].child_frame_id, "odin2/imu");
+  EXPECT_EQ(cam.values()[0].header.frame_id, "odin2/lidar");
+  EXPECT_EQ(cam.values()[0].child_frame_id, "odin2/camera0");
+  EXPECT_EQ(imu.values()[0].child_frame_id, "odin2/imu");
+  EXPECT_DOUBLE_EQ(lf.values()[0].pose.pose.position.x, 1);
+  ASSERT_TRUE(until([&] {
+    return channelMatches(device.status.values().back(), Channel::kOdom,
+                          [](const auto& c) { return c.received == 10 && c.out_of_order == 0; });
+  }));
+}
+TEST(Runtime, OdometryRateGateDoesNotSuppressOtherSources) {
+  auto cfg = settings();
+  cfg.streams.at(Channel::kOdom).enabled = true;
+  cfg.streams.at(Channel::kOdom).publish_rate = 1;
+  Running device(cfg);
+  Inbox<nav_msgs::Odometry> lf(device.node, "odom_lf"), hf(device.node, "odom_hf");
+  ASSERT_TRUE(device.ready());
+  ASSERT_TRUE(until([&] { return lf.subscriber.getNumPublishers() && hf.subscriber.getNumPublishers(); }));
+  device.sdk->emit(Channel::kOdom, odometry(0,1,1000000));
+  device.sdk->emit(Channel::kOdom, odometry(1,1,1000000));
+  ASSERT_TRUE(until([&] { return lf.values().size() == 1 && hf.values().size() == 1; }));
+}
+bool sawTransform(const Inbox<tf2_msgs::TFMessage>& inbox, const std::string& parent,
+                  const std::string& child) {
+  for (const auto& m : inbox.values())
+    for (const auto& t : m.transforms)
+      if (t.header.frame_id == parent && t.child_frame_id == child) return true;
+  return false;
+}
+TEST(Runtime, TfBroadcastIsDisabledByDefault) {
+  auto cfg = settings();
+  ASSERT_FALSE(cfg.broadcast_tf);
+  cfg.tf_prefix = "disabled_tf_case";
+  cfg.streams.at(Channel::kOdom).enabled = true;
+  Running device(cfg);
+  Inbox<tf2_msgs::TFMessage> tf(device.node, "/tf");
+  Inbox<nav_msgs::Odometry> lf(device.node, "odom_lf");
+  ASSERT_TRUE(device.ready());
+  ASSERT_TRUE(until([&] { return lf.subscriber.getNumPublishers() && tf.subscriber.getNumPublishers(); }));
+  device.sdk->emit(Channel::kOdom, odometry(0,1,1000000));
+  device.sdk->emit(Channel::kOdom, odometry(4,1,1000000));
+  ASSERT_TRUE(until([&] { return !lf.values().empty(); }));
+  ros::WallDuration(.1).sleep();
+  EXPECT_FALSE(sawTransform(tf, "disabled_tf_case/odom", "disabled_tf_case/imu"));
+  EXPECT_FALSE(sawTransform(tf, "disabled_tf_case/odom", "disabled_tf_case/map"));
+}
+TEST(Runtime, ExplicitTfBroadcastPublishesOdomToImuAndOdomToMap) {
+  auto cfg = settings();
+  cfg.broadcast_tf = true;
+  cfg.tf_prefix = "enabled_tf_case";
+  cfg.streams.at(Channel::kOdom).enabled = true;
+  Running device(cfg);
+  Inbox<tf2_msgs::TFMessage> tf(device.node, "/tf");
+  ASSERT_TRUE(device.ready());
+  ASSERT_TRUE(until([&] { return tf.subscriber.getNumPublishers(); }));
+  device.sdk->emit(Channel::kOdom, odometry(0,1,1000000));
+  device.sdk->emit(Channel::kOdom, odometry(4,1,1000000));
+  EXPECT_TRUE(until([&] {
+    return sawTransform(tf, "enabled_tf_case/odom", "enabled_tf_case/imu") &&
+           sawTransform(tf, "enabled_tf_case/odom", "enabled_tf_case/map");
+  }));
 }
 }  // namespace
 

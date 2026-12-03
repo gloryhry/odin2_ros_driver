@@ -167,6 +167,25 @@ class JetsonPublishing(unittest.TestCase):
         tags = publish.image_tags("image", support.select("36.4.3"), self.revision, "main")
         self.assertEqual(len(tags), 2)
 
+    def test_non_default_branch_uses_branch_prefixed_tags_without_latest_or_bare_l4t(self):
+        branches = (("odin2-v2.0.3_20260518", "sdk-2.0.3_20260518"),
+                    ("feature/test-branch", "feature-test-branch"))
+        for ref, prefix in branches:
+            for row in support.catalog()["versions"]:
+                with self.subTest(ref=ref, l4t=row["l4t"]):
+                    tags = publish.image_tags("image", row, self.revision, ref, ref_type="branch")
+                    expected = ["image:" + prefix + "-l4t" + row["l4t"],
+                                "image:sha-" + self.revision + "-l4t" + row["l4t"]]
+                    if row["legacy_alias"]:
+                        expected.append("image:" + prefix)
+                    self.assertEqual(tags, expected)
+                    self.assertNotIn("image:latest", tags)
+                    self.assertNotIn("image:l4t" + row["l4t"], tags)
+        tags = publish.image_tags("image", support.select("36.4.0"), self.revision,
+                                  "master", ref_type="branch")
+        self.assertEqual(tags, ["image:l4t36.4.0", "image:sha-" + self.revision + "-l4t36.4.0",
+                                "image:latest"])
+
     def artifacts(self, folder):
         rows = support.catalog()["versions"]
         for index, row in enumerate(rows):
@@ -187,10 +206,10 @@ class JetsonPublishing(unittest.TestCase):
         return json.dumps({"config": {"Labels": {"org.opencontainers.image.revision": self.revision,
             "io.odin2.target.l4t": row["l4t"]}}})
 
-    def invoke(self, folder, inspect=None):
+    def invoke(self, folder, inspect=None, ref_name="v1.2.3", ref_type="tag"):
         with mock.patch.object(publish.sys, "argv", ["publish", str(folder)]), \
                 mock.patch.dict(os.environ, GITHUB_SHA=self.revision,
-                    GITHUB_REPOSITORY="Owner/Repo", GITHUB_REF_NAME="v1.2.3", GITHUB_REF_TYPE="tag"), \
+                    GITHUB_REPOSITORY="Owner/Repo", GITHUB_REF_NAME=ref_name, GITHUB_REF_TYPE=ref_type), \
                 mock.patch.object(publish.subprocess, "check_output", side_effect=inspect or self.inspect), \
                 mock.patch.object(publish.subprocess, "run") as run:
             try:
@@ -235,6 +254,20 @@ class JetsonPublishing(unittest.TestCase):
             self.assertEqual(len(self.published), 18)
             latest = [call for call in self.published if any(arg.endswith(":latest") for arg in call.args[0])]
             self.assertEqual(len(latest), 2)
+
+    def test_non_default_branch_main_publishes_only_branch_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self.artifacts(root)
+            self.invoke(root, ref_name="odin2-v2.0.3_20260518", ref_type="branch")
+            self.assertEqual(len(self.published), 18)
+            tags = [command[i + 1] for call in self.published for command in [call.args[0]]
+                    for i, arg in enumerate(command) if arg == "--tag"]
+            self.assertFalse(any(tag.endswith(":latest") for tag in tags))
+            self.assertFalse(any(":l4t" in tag for tag in tags))
+            self.assertEqual(sum(tag.endswith(":sdk-2.0.3_20260518") for tag in tags), 2)
+            self.assertEqual(sum(":sdk-2.0.3_20260518-l4t" in tag for tag in tags), 18)
+            self.assertEqual(sum(":sha-" + self.revision + "-l4t" in tag for tag in tags), 18)
 
 
 if __name__ == "__main__":

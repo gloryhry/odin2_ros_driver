@@ -5,6 +5,7 @@
 #include <pcl/register_point_struct.h>
 
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 
@@ -30,9 +31,12 @@ TEST(CloudPcl, OfficialRawLayoutMatchesXNavConsumer) {
   good.z = 500;
   good.intensity = 255;
   good.confidence = 201;
-  packet.points.assign(49152, good);
-  packet.points[1535] = {};
-  packet.points[6143].z = std::numeric_limits<float>::infinity();
+  std::vector<odin_driver::sdk::OdinRawPoint<float>> points(49152, good);
+  points[1535] = {};
+  points[6143].z = std::numeric_limits<float>::infinity();
+  packet.point_count = points.size();
+  packet.payload.resize(points.size() * sizeof(points[0]));
+  std::memcpy(packet.payload.data(), points.data(), packet.payload.size());
   const auto message = odin_driver::rawCloud(packet, {});
 
   // Use PCL's actual field mapper; wire offsets deliberately differ from the
@@ -55,7 +59,7 @@ TEST(CloudPcl, OfficialRawLayoutMatchesXNavConsumer) {
   }
   pcl::PointCloud<OdinConsumerPoint> output;
   pcl::fromPCLPointCloud2(wire, output);
-  ASSERT_EQ(output.size(), packet.points.size());
+  ASSERT_EQ(output.size(), points.size());
   EXPECT_FALSE(output.is_dense);
   const std::vector<std::pair<size_t, float>> scan_times = {
       {0, 0}, {1536, .00304414f}, {6144, .01217656f}, {49151, .09436834f}};

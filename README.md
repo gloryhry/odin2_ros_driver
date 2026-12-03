@@ -1,8 +1,8 @@
 # Odin2 ROS1 驱动
 
-`odin2_ros_driver` 基于随仓库提供的 Odin SDK **3.3.0_20260822**，使用 ROS Noetic 和 C++17。支持 x86_64、ARM64、Jetson Orin JetPack 5/6。SDK 源码保持原样，图像自动优先硬件解码，全部硬解不可用时回退 CPU；Jetson 提供与 JetPack 匹配的专用镜像，见 [硬件解码与部署](docs/hardware-decoding.md)。
+`odin2_ros_driver` 基于随仓库提供的 Odin SDK **20260518**，使用 ROS Noetic 和 C++17。供应商 changelog 标为 **V2.0.3_20260518**，但该包的 `GetSdkVersion()` 实际返回 **2.0.2_20260518**；镜像元数据按 changelog 标记 `2.0.3_20260518`，设备信息服务保留 SDK 返回值。支持 x86_64、ARM64、Jetson Orin JetPack 5/6。SDK 适配在构建目录生成源码副本，MJPEG 图像自动优先硬件解码，全部硬解不可用时回退 CPU；Jetson 提供与 JetPack 匹配的专用镜像，见 [硬件解码与部署](docs/hardware-decoding.md)。
 
-每台设备具有独立命名空间、连接状态机、有界队列、时间映射、解码器和动态配置。支持 SDK 的原始／SLAM 点云、左右相机、IMU、高低频里程计、TF 和遥测；默认仅启用原始点云、IMU、遥测和诊断。提供具名管理服务及异步文件任务。代码和模拟验收已交付；设备固件兼容性、真实网络、ARM／Orin 性能仍须实机验收，见 [验证记录](docs/validation.md)。
+每台设备具有独立命名空间、连接状态机、有界队列、时间映射、解码器和动态配置。六个 SDK 通道为原始点云、SLAM 点云、左右 MJPEG 相机、IMU 和统一里程计；里程计按 source type 派生高低频与外参话题，可选广播 TF。默认仅启用原始点云和 IMU，另发布状态与诊断。提供具名管理服务及异步文件任务。本次 SDK 迁移的测试结果须重新生成；[验证记录](docs/validation.md) 及既有硬解、Jetson 记录属于旧 SDK，不能作为 20260518 的验收结果。设备固件兼容性、真实网络和 ARM／Orin 性能仍须实机验收。
 
 ## 快速启动
 
@@ -52,27 +52,28 @@ catkin_make install
 source install/setup.bash
 ```
 
-SDK 作为构建依赖编译，示例程序关闭，完整 `libodin_sdk.so*` 链安装到 Catkin 的 `lib`。本机专用构建可启用 `-DODIN_DRIVER_NATIVE=ON`，可选 `-DODIN_DRIVER_LTO=ON`；发布镜像禁止使用本机指令集和 fast-math。ARM32 不在本轮支持范围内。
+根 CMake 直接构建 `sdk_api/sdk`，不运行供应商顶层构建或示例程序；SDK 为启用 PIC 的静态 `libodin_sdk.a`，随驱动安装到 Catkin 的 `lib`。构建目录适配修复数据监听先于订阅、命令应答等待器注册顺序及 SDK 错误码保留，供应商源码保持不变。本机专用构建可启用 `-DODIN_DRIVER_NATIVE=ON`，可选 `-DODIN_DRIVER_LTO=ON`；发布镜像禁止使用本机指令集和 fast-math。ARM32 不在支持范围内。
 
 默认测试构建使用 PCL 验证点云订阅兼容性，`libpcl-dev` 仅用于测试，不增加运行时依赖。
 
 ## 配置与接口
 
-现有部署升级时须同步检查订阅端：原始点云恢复官方 18 字节布局，`intensity` 改为 UINT8，并提供逐点 `offset_time`。滤波控制仅支持 adaptive，`confidence_threshold/min_depth` 配置会被拒绝；相机 `publish_rate` 仅限制图像输出，编码透传速率通过设备 FPS 控制。迁移步骤见 [升级兼容性](docs/deployment.md#升级兼容性)。
+现有部署升级时须同步检查订阅端：原始点云使用官方 18 字节布局，`intensity` 与 `confidence` 为 UINT8，并提供逐点 `offset_time`。设备时间戳按 SDK 微秒转换为 ROS 纳秒；里程计整数值按 `1e-6` 转换，SDK covariance 保留 18 项。相机只接受 MJPEG（format code 0），`publish_rate` 仅限制解码图像和 MJPEG 压缩图像，编码消息逐包透传；设备 FPS 通过受支持的相机模式配置。滤波参数、PTP／设备同步管理、算法下行和独立 telemetry 配置已从当前接口移除；SLAM／Odom 内部同步仍由 slam_world 控制。迁移步骤见 [升级兼容性](docs/deployment.md#升级兼容性)。
 
 配置示例：
 
 | 文件 | 用途 |
 |---|---|
-| [default.yaml](config/default.yaml) | 点云、IMU、遥测 |
-| [all_channels.yaml](config/all_channels.yaml) | 所有 SDK 输出；需能力表支持 |
+| [default.yaml](config/default.yaml) | 原始点云与 IMU（默认通道） |
+| [all_channels.yaml](config/all_channels.yaml) | 六个 SDK 通道；需能力表支持 |
 | [stereo.yaml](config/stereo.yaml) | 双目 MJPEG 与基本传感器输出 |
 | [multi_device.yaml](config/multi_device.yaml) | 两台独立设备；必须替换 SN |
-| [orin.yaml](config/orin.yaml) | 有界小队列、可选编码透传，按负载启用相机 |
+| [orin.yaml](config/orin.yaml) | 有界小队列、MJPEG 编码透传，按负载启用相机 |
 
 ```bash
 rosservice call /odin2/get_device_info '{}'
-rosservice call /odin2/get_channel_config '{channel: 0}'
+# get_device_info 返回支持的通道和相机模式；set_stream 使用完整请求
+rosservice call /odin2/set_stream '{config: {channel: 0, enabled: true, transport: 0, width: 0, height: 0, fps: 0, format: 255, publish_rate: 10}}'
 rostopic echo /odin2/status
 rosrun rqt_reconfigure rqt_reconfigure
 sudo apt-get install ros-noetic-rviz

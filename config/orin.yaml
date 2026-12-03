@@ -12,12 +12,9 @@ devices:
       queue_bytes: 8388608
     imu:
       enabled: true
-    telemetry:
-      enabled: true
-      transport: tcp
     camera0:
       enabled: false
-      format: h264
+      format: mjpeg
       transport: tcp
       publish_decoded: false
       publish_encoded: true
@@ -25,7 +22,7 @@ devices:
       queue_bytes: 16777216
     camera1:
       enabled: false
-      format: h264
+      format: mjpeg
       transport: tcp
       publish_decoded: false
       publish_encoded: true

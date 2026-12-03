@@ -7,7 +7,6 @@
         streams:
           raw_point: {enabled: false}
           imu: {enabled: false}
-          telemetry: {enabled: false}
           camera1: {enabled: true, format: mjpeg, width: 16, height: 16, fps: 10}
     </rosparam>
   </node>

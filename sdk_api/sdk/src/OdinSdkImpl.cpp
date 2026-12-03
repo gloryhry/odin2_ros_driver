@@ -57,20 +57,20 @@ void OdinSdkImpl::RegisterSlamCallback(OdinDeviceHandle handle, OdinSlamCallback
   if (device) device->RegisterSlamCallback(cb, user_data);
 }
 
-void OdinSdkImpl::RegisterCameraCallback(OdinDeviceHandle handle, OdinCameraCallback cb,
+void OdinSdkImpl::RegisterImageCallback(OdinDeviceHandle handle, OdinImageCallback cb,
                                         void *user_data) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   OdinDeviceHandle resolved = ResolveHandleLocked(handle);
   IDevice *device = GetDeviceLocked(resolved);
-  if (device) device->RegisterCameraCallback(cb, user_data);
+  if (device) device->RegisterImageCallback(cb, user_data);
 }
 
-void OdinSdkImpl::RegisterCameraCallback2(OdinDeviceHandle handle, OdinCameraCallback cb,
+void OdinSdkImpl::RegisterImageCallback2(OdinDeviceHandle handle, OdinImageCallback2 cb,
                                          void *user_data) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   OdinDeviceHandle resolved = ResolveHandleLocked(handle);
   IDevice *device = GetDeviceLocked(resolved);
-  if (device) device->RegisterCameraCallback2(cb, user_data);
+  if (device) device->RegisterImageCallback2(cb, user_data);
 }
 
 void OdinSdkImpl::RegisterImuCallback(OdinDeviceHandle handle, OdinImuCallback cb,
@@ -87,30 +87,6 @@ void OdinSdkImpl::RegisterOdomCallback(OdinDeviceHandle handle, OdinOdomCallback
   OdinDeviceHandle resolved = ResolveHandleLocked(handle);
   IDevice *device = GetDeviceLocked(resolved);
   if (device) device->RegisterOdomCallback(cb, user_data);
-}
-
-void OdinSdkImpl::RegisterTelemetryCallback(OdinDeviceHandle handle, OdinTelemetryCallback cb,
-                                            void *user_data) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(handle);
-  IDevice *device = GetDeviceLocked(resolved);
-  if (device) device->RegisterTelemetryCallback(cb, user_data);
-}
-
-OdinResult OdinSdkImpl::StartTelemetry(OdinDeviceHandle handle) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(handle);
-  IDevice *device = GetDeviceLocked(resolved);
-  if (device == nullptr) return OdinResult::kNotInitialized;
-  return device->StartTelemetry();
-}
-
-void OdinSdkImpl::RegisterTfCallback(OdinDeviceHandle handle, OdinTfCallback cb,
-                                     void *user_data) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(handle);
-  IDevice *device = GetDeviceLocked(resolved);
-  if (device) device->RegisterTfCallback(cb, user_data);
 }
 
 void OdinSdkImpl::EnableSlamOdomSyncForDevice(OdinDeviceHandle handle, bool enabled,
@@ -134,13 +110,13 @@ OdinResult OdinSdkImpl::GetFirmwareVersion(OdinDeviceHandle handle, std::string 
   return device->GetFirmwareVersion(version, timeout_ms);
 }
 
-OdinResult OdinSdkImpl::SetDeviceMode(OdinDeviceHandle handle, OdinDeviceMode mode,
+OdinResult OdinSdkImpl::SetOperatingMode(OdinDeviceHandle handle, OdinOperatingMode mode,
                                          uint32_t timeout_ms) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   OdinDeviceHandle resolved = ResolveHandleLocked(handle);
   IDevice *device = GetDeviceLocked(resolved);
   if (device == nullptr) return OdinResult::kNotInitialized;
-  return device->SetDeviceMode(mode, timeout_ms);
+  return device->SetOperatingMode(mode, timeout_ms);
 }
 
 bool OdinSdkImpl::IsInitialized() const {
@@ -215,14 +191,14 @@ OdinDeviceHandle OdinSdkImpl::ConnectDevice(const DiscoveredDevice &discovered_d
     return kInvalidDeviceHandle;
   }
 
-  // Step 2: Configure heartbeat interval/timeout and register success keep-alive callback
+  // Step 2: Configure heartbeat interval/timeout and register failure callback
   auto* odin2_device = dynamic_cast<Odin2Device*>(device.get());
   if (odin2_device) {
     odin2_device->SetHeartbeatInterval(heartbeat_interval_ms_);
     odin2_device->SetHeartbeatTimeout(heartbeat_timeout_ms_);
   }
-  device->SetHeartbeatSuccessCallback([this](OdinDeviceHandle h) {
-    OnDeviceHeartbeatSuccess(h);
+  device->SetHeartbeatFailedCallback([this](OdinDeviceHandle h) {
+    OnDeviceHeartbeatFailed(h);
   });
 
   // Step 3: Device handles connection internally (command channel only)
@@ -291,15 +267,14 @@ void OdinSdkImpl::DisconnectAllDevices() {
 // =============================================================================
 
 OdinResult OdinSdkImpl::GetDeviceFile(OdinDeviceHandle device, OdinUpgradeProgressCallback cb,
-                                      OdinFileType type, std::string save_path,
-                                      uint32_t timeout_ms) {
+                                      OdinFileType type, std::string save_path) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   OdinDeviceHandle resolved = ResolveHandleLocked(device);
   IDevice *dev = GetDeviceLocked(resolved);
   if (dev == nullptr) return OdinResult::kInvalidArgument;
 
-  // Delegate to device (prefers 0x41 channel for kCalibrationFile, HTTP fallback).
-  return dev->GetFile(type, save_path, cb, timeout_ms);
+  // Delegate to device
+  return dev->GetFile(type, save_path, cb);
 }
 
 OdinResult OdinSdkImpl::SendFileToDevice(OdinDeviceHandle device, OdinUpgradeProgressCallback cb,
@@ -309,43 +284,17 @@ OdinResult OdinSdkImpl::SendFileToDevice(OdinDeviceHandle device, OdinUpgradePro
   IDevice *dev = GetDeviceLocked(resolved);
   if (dev == nullptr) return OdinResult::kInvalidArgument;
 
+  // Delegate to device
   return dev->SendFile(type, file_path, cb);
 }
 
-OdinResult OdinSdkImpl::SetSensorMode(OdinDeviceHandle device, OdinSensorMode mode,
+OdinResult OdinSdkImpl::SetSensorMode(OdinDeviceHandle device, uint8_t mode,
                                       uint32_t timeout_ms) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   OdinDeviceHandle resolved = ResolveHandleLocked(device);
   IDevice *dev = GetDeviceLocked(resolved);
   if (dev == nullptr) return OdinResult::kNotInitialized;
   return dev->SetSensorMode(mode, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::SendAlgoData(OdinDeviceHandle device, const uint8_t* data,
-                                     size_t len) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->SendAlgoData(data, len);
-}
-
-OdinResult OdinSdkImpl::GetSensorMode(OdinDeviceHandle device, OdinSensorMode& mode,
-                                     uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetSensorMode(mode, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::GetDeviceMode(OdinDeviceHandle device, OdinDeviceMode& mode,
-                                      uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetDeviceMode(mode, timeout_ms);
 }
 
 OdinResult OdinSdkImpl::StartStream(OdinDeviceHandle device, OdinDataChannel channel,
@@ -378,103 +327,11 @@ OdinResult OdinSdkImpl::CloseStream(OdinDeviceHandle device, OdinDataChannel cha
   return dev->CloseStream(channel, timeout_ms);
 }
 
-OdinResult OdinSdkImpl::GetChannelConfig(OdinDeviceHandle device, OdinDataChannel channel,
-                                         OdinChannelConfigInfo& info, uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetChannelConfig(channel, info, timeout_ms);
+void OdinSdkImpl::SetHeartbeatFailedNotifyCallback(HeartbeatFailedNotifyCallback cb) {
+  heartbeat_failed_notify_cb_ = cb;
 }
 
-OdinResult OdinSdkImpl::SetFilterParam(OdinDeviceHandle device,
-                                       const OdinLidarFilterParams& params,
-                                       uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->SetFilterParam(params, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::GetFilterParam(OdinDeviceHandle device,
-                                       OdinLidarFilterParams& params,
-                                       uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetFilterParam(params, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::RestoreDefaultConfig(OdinDeviceHandle device, uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->RestoreDefaultConfig(timeout_ms);
-}
-
-OdinResult OdinSdkImpl::SetDefaultSyncMode(OdinDeviceHandle device, OdinTimeSyncMode mode,
-                                           uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->SetDefaultSyncMode(mode, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::GetDefaultSyncMode(OdinDeviceHandle device, OdinTimeSyncMode& mode,
-                                           uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetDefaultSyncMode(mode, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::GetPtpSyncStatus(OdinDeviceHandle device, OdinPtpSyncStatus& status,
-                                         uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetPtpSyncStatus(status, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::SetAdaptiveParam(OdinDeviceHandle device,
-                                         const OdinAdaptiveFilterParam& param,
-                                         uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->SetAdaptiveParam(param, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::GetAdaptiveParam(OdinDeviceHandle device,
-                                         OdinAdaptiveFilterParam& param,
-                                         uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->GetAdaptiveParam(param, timeout_ms);
-}
-
-OdinResult OdinSdkImpl::ResetInitialPose(OdinDeviceHandle device, uint32_t timeout_ms) {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  OdinDeviceHandle resolved = ResolveHandleLocked(device);
-  IDevice *dev = GetDeviceLocked(resolved);
-  if (dev == nullptr) return OdinResult::kNotInitialized;
-  return dev->ResetInitialPose(timeout_ms);
-}
-
-void OdinSdkImpl::SetHeartbeatSuccessNotifyCallback(HeartbeatSuccessNotifyCallback cb) {
-  heartbeat_success_notify_cb_ = cb;
-}
-
-void OdinSdkImpl::OnDeviceHeartbeatSuccess(OdinDeviceHandle handle) {
+void OdinSdkImpl::OnDeviceHeartbeatFailed(OdinDeviceHandle handle) {
   DiscoveredDevice device;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -483,9 +340,15 @@ void OdinSdkImpl::OnDeviceHeartbeatSuccess(OdinDeviceHandle handle) {
       device = it->second->GetDiscoveredDevice();
     }
   }
-
-  if (heartbeat_success_notify_cb_) {
-    heartbeat_success_notify_cb_(device);
+  
+  LOG_INFO("OdinSdkImpl: Device heartbeat failed, handle=%u, sn=%s, ip=%s\n", 
+           handle, device.sn.c_str(), device.network.ip_address.c_str());
+  
+  if (heartbeat_failed_notify_cb_) {
+    LOG_INFO("OdinSdkImpl: Calling heartbeat_failed_notify_cb_ (on_detach)\n");
+    heartbeat_failed_notify_cb_(device);
+  } else {
+    LOG_WARN("OdinSdkImpl: heartbeat_failed_notify_cb_ is not set, on_detach will not be called\n");
   }
 }
 

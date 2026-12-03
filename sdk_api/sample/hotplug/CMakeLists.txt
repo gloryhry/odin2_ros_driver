@@ -14,7 +14,7 @@ add_executable(odin_hotplug main.cpp)
 target_include_directories(odin_hotplug
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../include/logger
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/logger
         ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/src
         ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/hotplugListener/IHotplugListener
         ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty)
@@ -34,4 +34,4 @@ elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
     target_compile_options(odin_hotplug PRIVATE -O2 -DNDEBUG)
 endif()
 
-install(TARGETS odin_hotplug RUNTIME DESTINATION bin/)
+install(TARGETS odin_hotplug RUNTIME DESTINATION odin_hotplug/)

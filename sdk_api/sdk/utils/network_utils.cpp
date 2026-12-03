@@ -83,7 +83,7 @@ SocketHandle CreateBroadcastSocket(const std::string& host_ip, uint16_t host_por
   local_addr.sin_family = AF_INET;
   local_addr.sin_port = htons(host_port);
   if (host_ip.empty() || host_ip == "0.0.0.0") {
-  local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
   } else if (inet_pton(AF_INET, host_ip.c_str(), &local_addr.sin_addr) != 1) {
     CloseSocket(sock);
     return kInvalidSocket;
@@ -93,30 +93,6 @@ SocketHandle CreateBroadcastSocket(const std::string& host_ip, uint16_t host_por
     CloseSocket(sock);
     return kInvalidSocket;
   }
-
-  return sock;
-}
-
-SocketHandle CreateBroadcastSocketForInterface(const std::string& host_ip, uint16_t host_port) {
-  // Bind to INADDR_ANY so the socket can receive limited-broadcast replies
-  // (destination 255.255.255.255); a socket bound to a concrete unicast
-  // address would not receive them.
-  SocketHandle sock = CreateBroadcastSocket("0.0.0.0", host_port);
-  if (sock == kInvalidSocket) return kInvalidSocket;
-
-#ifndef _WIN32
-  // Pin the egress interface to the NIC that owns host_ip so probes leave that
-  // NIC even when it is not on the default route. Requires CAP_NET_RAW.
-  std::string ifname = GetInterfaceNameForIp(host_ip);
-  if (!ifname.empty()) {
-    if (setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, ifname.c_str(),
-                   static_cast<socklen_t>(ifname.size())) != 0) {
-      // Non-fatal: keep the socket but fall back to default-route egress.
-    }
-  }
-#else
-  (void)host_ip;
-#endif
 
   return sock;
 }
@@ -165,32 +141,6 @@ std::vector<std::string> GetLocalIPAddresses() {
   return ips;
 }
 
-std::string GetInterfaceNameForIp(const std::string& host_ip) {
-#ifndef _WIN32
-  struct ifaddrs* ifaddr = nullptr;
-  std::string result;
-  if (getifaddrs(&ifaddr) == 0) {
-    for (auto ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-      if (ifa->ifa_addr == nullptr) continue;
-      if (ifa->ifa_addr->sa_family != AF_INET) continue;
-
-      char ip[INET_ADDRSTRLEN];
-      auto* sa = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
-      inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
-      if (host_ip == ip) {
-        result = (ifa->ifa_name != nullptr) ? ifa->ifa_name : "";
-        break;
-      }
-    }
-    freeifaddrs(ifaddr);
-  }
-  return result;
-#else
-  (void)host_ip;
-  return "";
-#endif
-}
-
 bool IpStringToBytes(const std::string& ip, uint8_t* bytes_out) {
   if (ip.empty() || bytes_out == nullptr) return false;
 
@@ -209,14 +159,6 @@ std::string BytesToIpString(const uint8_t* bytes) {
   if (bytes == nullptr) return "";
   return std::to_string(bytes[0]) + "." + std::to_string(bytes[1]) + "." +
          std::to_string(bytes[2]) + "." + std::to_string(bytes[3]);
-}
-
-std::string BytesToMacString(const uint8_t* bytes) {
-  if (bytes == nullptr) return "";
-  char buf[18] = {0};
-  snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x", bytes[0], bytes[1], bytes[2],
-           bytes[3], bytes[4], bytes[5]);
-  return std::string(buf);
 }
 
 // =============================================================================
@@ -250,7 +192,6 @@ bool ParseDiscoveryResponse(const uint8_t* data, size_t length, DiscoveredDevice
   // Check if this is a discovery response
   // Minimum payload: status(1) + SN(16) + IP(4) = 21 bytes
   // Extended payload: + model(32) = 53 bytes
-  // Version 0x01 extension: + device_mac(6) = 59 bytes
   if (odin_pkt->GetCmdId() != kCmdIdDeviceQuery) return false;
   if (odin_pkt->GetCmdType() != OdinConst::kCmdTypeAck) return false;
   if (odin_pkt->GetPayloadSize() < 21) return false;
@@ -282,16 +223,10 @@ bool ParseDiscoveryResponse(const uint8_t* data, size_t length, DiscoveredDevice
     if (model_null_pos != std::string::npos) model.resize(model_null_pos);
   }
 
-  // Parse device MAC (bytes 53-58, 6 bytes) if available
-  std::string mac;
-  if (odin_pkt->GetPayloadSize() >= 59) {
-    mac = BytesToMacString(payload + 53);
-  }
-
   device_out.network.ip_address = ip;
-  device_out.network.mac = mac;
   device_out.sn = sn;
   device_out.model = model;
+  device_out.firmware_version = "1.0.0";
   device_out.connection = MTConnectionType::kEthernet;
 
   return true;
@@ -325,6 +260,7 @@ bool SendDiscoveryBroadcast(SocketHandle sock, uint16_t target_port,
 namespace {
 constexpr const char* kContextKeyHostIp = "host_ip";
 constexpr const char* kContextKeyPort = "port";
+std::atomic<uint16_t> g_discovery_seq{0};
 
 uint16_t GenerateRandomPort() {
   static std::random_device rd;
@@ -343,10 +279,7 @@ bool DiscoverDevicesOnInterface(std::vector<DiscoveredDevice>& devices, uint32_t
   if (timeout_ms == 0) timeout_ms = 2000;
   if (!AcquireWinsock()) return false;
 
-  // Bind to INADDR_ANY (to receive limited-broadcast replies with destination
-  // 255.255.255.255) while pinning egress to the NIC that owns host_ip via
-  // SO_BINDTODEVICE. Send and receive on this single socket.
-  SocketHandle sock = CreateBroadcastSocketForInterface(host_ip, host_port);
+  SocketHandle sock = CreateBroadcastSocket(host_ip, host_port);
   if (sock == kInvalidSocket) {
     ReleaseWinsock();
     return false;
@@ -357,60 +290,80 @@ bool DiscoverDevicesOnInterface(std::vector<DiscoveredDevice>& devices, uint32_t
   context[kContextKeyHostIp] = host_ip;
   context[kContextKeyPort] = std::to_string(target_port);
 
-  // Send discovery broadcast (reuse shared helper)
-  if (!SendDiscoveryBroadcast(sock, target_port, context, discovery)) {
-    CloseSocket(sock);
-    ReleaseWinsock();
-    return false;
-  }
+  bool success = true;
+  do {
+    // Build and send discovery request
+    uint16_t seq = g_discovery_seq.fetch_add(1);
+    std::vector<uint8_t> frame;
+    if (!discovery->BuildRequest(seq, context, frame)) {
+      success = false;
+      break;
+    }
 
-  // Receive responses
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  std::set<std::string> seen;
-  std::vector<uint8_t> buffer(512);
+    sockaddr_in broadcast_addr;
+    std::memset(&broadcast_addr, 0, sizeof(broadcast_addr));
+    broadcast_addr.sin_family = AF_INET;
+    broadcast_addr.sin_port = htons(target_port);
+    broadcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    if (sendto(sock, reinterpret_cast<const char*>(frame.data()), static_cast<int>(frame.size()), 0,
+               reinterpret_cast<sockaddr*>(&broadcast_addr), sizeof(broadcast_addr)) < 0) {
+      success = false;
+      break;
+    }
 
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now());
-    timeval tv;
-    tv.tv_sec = static_cast<long>(remaining.count() / 1000);
-    tv.tv_usec = static_cast<long>((remaining.count() % 1000) * 1000);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::set<std::string> seen;
+    std::vector<uint8_t> buffer(512);
 
-    fd_set read_fds;
-    FD_ZERO(&read_fds);
-    FD_SET(sock, &read_fds);
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      timeval tv;
+      tv.tv_sec = static_cast<long>(remaining.count() / 1000);
+      tv.tv_usec = static_cast<long>((remaining.count() % 1000) * 1000);
+
+      fd_set read_fds;
+      FD_ZERO(&read_fds);
+      FD_SET(sock, &read_fds);
 #ifdef _WIN32
-    int ready = select(0, &read_fds, nullptr, nullptr, &tv);
+      int ready = select(0, &read_fds, nullptr, nullptr, &tv);
 #else
-    int ready = select(static_cast<int>(sock + 1), &read_fds, nullptr, nullptr, &tv);
+      int ready = select(static_cast<int>(sock + 1), &read_fds, nullptr, nullptr, &tv);
 #endif
-    if (ready <= 0 || !FD_ISSET(sock, &read_fds)) continue;
+      if (ready <= 0 || !FD_ISSET(sock, &read_fds)) continue;
 
-    sockaddr_in from_addr;
-    socklen_t addr_len = sizeof(from_addr);
-    int len =
-        recvfrom(sock, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
-                 reinterpret_cast<sockaddr*>(&from_addr), &addr_len);
-    if (len <= 0) continue;
+      sockaddr_in from_addr;
+      socklen_t addr_len = sizeof(from_addr);
+      int len =
+          recvfrom(sock, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
+                   reinterpret_cast<sockaddr*>(&from_addr), &addr_len);
+      if (len <= 0) continue;
 
-    // Parse response using discovery
-    DiscoveredDevice device;
-    if (!discovery->ParseResponse(buffer.data(), static_cast<size_t>(len), device)) continue;
+      // Parse response using discovery
+      DiscoveredDevice device;
+      if (!discovery->ParseResponse(buffer.data(), static_cast<size_t>(len), device)) continue;
 
-    // Use actual socket source IP instead of protocol payload IP
-    char socket_ip[INET_ADDRSTRLEN];
-    inet_ntop(AF_INET, &from_addr.sin_addr, socket_ip, INET_ADDRSTRLEN);
-    device.network.ip_address = socket_ip;
+        // Use actual socket source IP instead of protocol payload IP
+#ifdef _WIN32
+      char socket_ip[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, &from_addr.sin_addr, socket_ip, INET_ADDRSTRLEN);
+      device.network.ip_address = socket_ip;
+#else
+      char socket_ip[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, &from_addr.sin_addr, socket_ip, INET_ADDRSTRLEN);
+      device.network.ip_address = socket_ip;
+#endif
 
-    if (!seen.insert(device.network.ip_address).second) continue;
+      if (!seen.insert(device.network.ip_address).second) continue;
 
-    device.host_ip = host_ip;
-    devices.push_back(device);
-  }
+      device.host_ip = host_ip;
+      devices.push_back(device);
+    }
+  } while (false);
 
   CloseSocket(sock);
   ReleaseWinsock();
-  return true;
+  return success;
 }
 
 bool DiscoverNetworkDevices(std::vector<DiscoveredDevice>& devices, uint32_t timeout_ms,

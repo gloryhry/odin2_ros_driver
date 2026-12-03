@@ -14,7 +14,7 @@ add_executable(odin_get_calibration main.cpp)
 target_include_directories(odin_get_calibration
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../include/logger
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/logger
         ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/src
         ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty)
 

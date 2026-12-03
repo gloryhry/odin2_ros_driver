@@ -1,5 +1,4 @@
 #include "UdpTransport.hpp"
-#include "logger.h"
 #include <cstring>
 #include <vector>
 
@@ -46,30 +45,12 @@ bool UdpTransport::Open(const ITransportAddress& local_address) {
     return false;
   }
 
-  // Set receive buffer size to 8MB to reduce packet loss on high-speed data transfer.
-  // On Linux the kernel doubles the value internally (for sk_buff bookkeeping),
-  // so getsockopt returns 2× the value we set. This requires
-  // net.core.rmem_max >= 8388608 on Linux.
-  const int rcvbuf_requested = 8 * 1024 * 1024;  // 8MB
-  if (setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
-                 reinterpret_cast<const char*>(&rcvbuf_requested), sizeof(rcvbuf_requested)) != 0) {
+  // Set receive buffer size to 8MB to reduce packet loss on high-speed data transfer
+  // This requires net.core.rmem_max >= 8388608 on Linux
+  int rcvbuf_size = 8 * 1024 * 1024;  // 8MB
+  if (setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, 
+                 reinterpret_cast<const char*>(&rcvbuf_size), sizeof(rcvbuf_size)) != 0) {
     // Failed to set buffer size, continue anyway with default
-  } else {
-#ifndef _WIN32
-    // Verify actual buffer size (Linux returns 2× the setsockopt value)
-    int actual_size = 0;
-    socklen_t optlen = sizeof(actual_size);
-    if (getsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
-                   reinterpret_cast<char*>(&actual_size), &optlen) == 0) {
-      if (actual_size < 2 * rcvbuf_requested) {
-        LOG_WARN("UDP SO_RCVBUF clamped: requested 8MB, actual %dKB. "
-                 "To avoid packet loss under high data rate, consider:\n"
-                 "  sudo sysctl -w net.core.rmem_max=%d   # 16MB\n"
-                 "  sudo sysctl -w net.core.rmem_default=%d  # 8MB\n",
-                 actual_size / 1024, 16 * 1024 * 1024, 8 * 1024 * 1024);
-      }
-    }
-#endif
   }
 
   local_address_ = *net_addr;

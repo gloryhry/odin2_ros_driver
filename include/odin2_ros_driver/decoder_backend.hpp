@@ -41,5 +41,4 @@ using Discovery = std::function<std::vector<Candidate>(sdk::OdinDataFormat)>;
 using Clock = std::function<std::chrono::steady_clock::time_point()>;
 std::vector<Candidate> discover(sdk::OdinDataFormat format);
 std::vector<Candidate> jetsonCandidates(sdk::OdinDataFormat format);
-sensor_msgs::Image convertNv12(const sdk::OdinCameraPacket& packet);
 }  // namespace odin_driver::decoding

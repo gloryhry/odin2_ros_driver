@@ -6,7 +6,8 @@ import rospy
 import rostest
 from sensor_msgs.msg import Image
 from odin2_ros_driver.msg import EncodedFrame, DeviceStatus
-from odin2_ros_driver.srv import GetChannelConfig, SetStream
+from odin2_ros_driver.srv import SetStream
+from odin2_ros_driver.msg import StreamConfig
 
 
 class AsyncDecoder(unittest.TestCase):
@@ -35,9 +36,8 @@ class AsyncDecoder(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
         rospy.set_param('/odin2_mock/MOCK1/pause_camera1', True)
-        get_config = rospy.ServiceProxy('/async_camera/get_channel_config', GetChannelConfig)
         set_stream = rospy.ServiceProxy('/async_camera/set_stream', SetStream)
-        config = get_config(17).effective
+        config = StreamConfig(channel=17, enabled=True, transport=1, width=16, height=16, fps=10, format=0)
         config.enabled = False
         self.assertTrue(set_stream(config).result.success)
         config.enabled = True

@@ -35,6 +35,8 @@ struct GstObjectDeleter {
 class JetsonBackend final : public Backend {
  public:
   explicit JetsonBackend(sdk::OdinDataFormat format) {
+    if (format != sdk::OdinDataFormat::kImageMjpeg)
+      throw std::invalid_argument("Jetson decoder only supports MJPEG");
     if (access("/dev/v4l2-nvdec", R_OK | W_OK) != 0 &&
         access("/dev/nvhost-nvdec", R_OK | W_OK) != 0)
       throw Error(Failure::backend, "Jetson NVDEC device missing or inaccessible");
@@ -62,18 +64,12 @@ class JetsonBackend final : public Backend {
       return element;
     };
     source_ = add("appsrc");
-    auto parser = add(format == sdk::OdinDataFormat::kImageH264   ? "h264parse"
-                      : format == sdk::OdinDataFormat::kImageH265 ? "h265parse"
-                                                                  : "jpegparse");
+    auto parser = add("jpegparse");
     auto decoder = add("nvv4l2decoder");
     auto converter = add("nvvidconv");
     auto filter = add("capsfilter");
     sink_ = add("appsink");
-    const char* input_caps = format == sdk::OdinDataFormat::kImageH264
-                                 ? "video/x-h264,stream-format=byte-stream,alignment=au"
-                             : format == sdk::OdinDataFormat::kImageH265
-                                 ? "video/x-h265,stream-format=byte-stream,alignment=au"
-                                 : "image/jpeg";
+    const char* input_caps = "image/jpeg";
     GstCaps* caps = gst_caps_from_string(input_caps);
     gst_app_src_set_caps(GST_APP_SRC(source_), caps);
     gst_caps_unref(caps);
@@ -81,9 +77,7 @@ class JetsonBackend final : public Backend {
                  guint64(64 * 1024 * 1024), nullptr);
     g_object_set(sink_, "sync", FALSE, "max-buffers", guint(8), "drop", FALSE, "wait-on-eos", FALSE,
                  nullptr);
-    // Never disable DPB: firmware streams may contain B-frames.
-    if (format == sdk::OdinDataFormat::kImageMjpeg)
-      g_object_set(decoder, "mjpeg", TRUE, nullptr);
+    g_object_set(decoder, "mjpeg", TRUE, nullptr);
     caps = gst_caps_from_string("video/x-raw,format=BGRx,width=[1,8192],height=[1,8192]");
     g_object_set(filter, "caps", caps, nullptr);
     gst_caps_unref(caps);
