@@ -44,10 +44,18 @@ _odin_replace_once(_odin_device_source [==[  if (!capture->Start(bind_addr, raw_
     g_used_ports.erase(dst_port);
     *port_ptr = 0;
   };
-  if (!capture->Start(bind_addr, raw_cb)) {
-    LOG_ERROR("StartStream: StartCapture failed\n");
+  // The SDK probes UDP ports, which can still be occupied by TCP sockets.
+  // Retry the actual capture bind before telling the device where to connect.
+  constexpr unsigned kMaxCaptureBindAttempts = 16;
+  for (unsigned attempt = 1; !capture->Start(bind_addr, raw_cb); ++attempt) {
     release_port();
-    return OdinResult::kSocketError;
+    dst_port = attempt < kMaxCaptureBindAttempts ? GenerateAvailablePort() : 0;
+    if (dst_port == 0) {
+      LOG_ERROR("StartStream: StartCapture failed\n");
+      return OdinResult::kSocketError;
+    }
+    *port_ptr = dst_port;
+    bind_addr = NetworkAddress(host_ip_, dst_port);
   }
   OdinResult result = command_->SendStartStream(channel, transport, dst_port, mode, timeout_ms);
   if (result != OdinResult::kOk) {

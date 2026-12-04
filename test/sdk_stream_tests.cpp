@@ -2,17 +2,94 @@
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "OdinProtocol.hpp"
 #include "odin_command_channel.h"
 #include "odin2_ros_driver/sdk.hpp"
+
+namespace {
+class ScopedTcpPortCollision;
+thread_local ScopedTcpPortCollision* tcp_port_collision = nullptr;
+
+// Occupy the actual TCP candidate after the SDK's UDP-only availability probe.
+// The hook is local to this test thread and never changes production linkage.
+class ScopedTcpPortCollision {
+ public:
+  explicit ScopedTcpPortCollision(unsigned count) : remaining_(count) {
+    tcp_port_collision = this;
+  }
+  ~ScopedTcpPortCollision() {
+    tcp_port_collision = nullptr;
+    for (int fd : sockets_)
+      close(fd);
+  }
+  ScopedTcpPortCollision(const ScopedTcpPortCollision&) = delete;
+  ScopedTcpPortCollision& operator=(const ScopedTcpPortCollision&) = delete;
+
+  void beforeBind(int fd, const sockaddr* address, socklen_t length) {
+    if (!remaining_ || !address || length < sizeof(sockaddr_in) || address->sa_family != AF_INET)
+      return;
+    int type = 0;
+    socklen_t size = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM)
+      return;
+    ++attempts;
+    const auto port = ntohs(reinterpret_cast<const sockaddr_in*>(address)->sin_port);
+    for (uint16_t reserved : ports)
+      if (reserved == port)
+        return;
+    int blocker = socket(AF_INET, SOCK_STREAM, 0);
+    int reuse = 1;
+    if (blocker < 0 || setsockopt(blocker, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse))) {
+      if (blocker >= 0)
+        close(blocker);
+      setup_failed = true;
+      return;
+    }
+    if (syscall(SYS_bind, blocker, address, length)) {
+      const int error = errno;
+      close(blocker);
+      if (error != EADDRINUSE)
+        setup_failed = true;
+      return;
+    }
+    if (listen(blocker, 1)) {
+      close(blocker);
+      setup_failed = true;
+      return;
+    }
+    --remaining_;
+    sockets_.push_back(blocker);
+    ports.push_back(port);
+  }
+
+  bool setup_failed = false;
+  unsigned attempts = 0;
+  std::vector<uint16_t> ports;
+
+ private:
+  unsigned remaining_;
+  std::vector<int> sockets_;
+};
+}  // namespace
+
+// Executable interposition also reaches the SDK inside a shared driver core;
+// --wrap=bind on this executable alone would not wrap that shared-library call.
+extern "C" int bind(int fd, const sockaddr* address, socklen_t length) noexcept {
+  if (tcp_port_collision)
+    tcp_port_collision->beforeBind(fd, address, length);
+  return static_cast<int>(syscall(SYS_bind, fd, address, length));
+}
 
 namespace {
 using namespace odin_driver;
@@ -221,6 +298,48 @@ TEST(SdkStream, TcpListenerExistsBeforeDeviceAcknowledgesSubscription) {
   settings.enabled = true;
   auto reply = sdk->start(handle, Channel::kImage0, settings, 1000);
   EXPECT_TRUE(reply.ok()) << reply.message;
+  EXPECT_EQ(firmware.camera_connections, 1u);
+  sdk->close(handle, Channel::kImage0);
+  sdk->disconnect(handle);
+}
+
+TEST(SdkStream, TcpPortCollisionSelectsAnotherPortBeforeSubscribing) {
+  Firmware firmware;
+  auto sdk = makeLiveSdk();
+  auto handle = sdk->connect(descriptor());
+  ASSERT_NE(handle, 0u);
+  auto settings = defaults().streams.at(Channel::kImage0);
+  settings.enabled = true;
+  {
+    ScopedTcpPortCollision collision(1);
+    auto reply = sdk->start(handle, Channel::kImage0, settings, 1000);
+    ASSERT_FALSE(collision.setup_failed);
+    ASSERT_EQ(collision.ports.size(), 1u);
+    EXPECT_TRUE(reply.ok()) << reply.message;
+    EXPECT_EQ(firmware.camera_connections, 1u);
+    EXPECT_NE(firmware.camera_port, collision.ports.front());
+  }
+  sdk->close(handle, Channel::kImage0);
+  sdk->disconnect(handle);
+}
+
+TEST(SdkStream, PersistentTcpPortCollisionsAreBoundedAndAllowRetry) {
+  Firmware firmware;
+  auto sdk = makeLiveSdk();
+  auto handle = sdk->connect(descriptor());
+  ASSERT_NE(handle, 0u);
+  auto settings = defaults().streams.at(Channel::kImage0);
+  settings.enabled = true;
+  {
+    ScopedTcpPortCollision collision(32);
+    auto reply = sdk->start(handle, Channel::kImage0, settings, 1000);
+    EXPECT_EQ(reply.code, sdk::OdinResult::kSocketError);
+    ASSERT_FALSE(collision.setup_failed);
+    EXPECT_GT(collision.attempts, 1u);
+    EXPECT_LT(collision.attempts, 32u);
+    EXPECT_EQ(firmware.camera_connections, 0u);
+  }
+  EXPECT_TRUE(sdk->start(handle, Channel::kImage0, settings, 1000).ok());
   EXPECT_EQ(firmware.camera_connections, 1u);
   sdk->close(handle, Channel::kImage0);
   sdk->disconnect(handle);
